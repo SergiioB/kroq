@@ -1,0 +1,32 @@
+{
+ "schema": "kroq_receipt_qwen4_crossmode_audit_v1",
+ "source": "xe-serve DOWNSTREAM_QUALITY_AUDIT_QUEUE.md + SKILL xe-serve-xefitq-quantizer \u00a71 + 2026-12-28 audit finding (700-item FP16 prefill MMLU partial)",
+ "checkpoint": "Qwen4-35B-A3B-KroQ-v1-4.0bpw (data-free uniform, unhealed)",
+ "int8_vs_fp16_prefill_40item_mmlu5shot": {
+  "probe": "ptok=400..2000, 40 items, seed 42; default INT8 prefill vs FP16 prefill (XE_EXL3_PREFILL_DTYPE=fp16, XE_KROQ_NO_W2D=1, XE_KROQ_NO_N512=1)",
+  "flips": "6/40 (15%)",
+  "median_abs_delta_logprob": 1.0087,
+  "max_abs_delta_logprob": 6.7162,
+  "median_4choice_kl_int8_vs_fp16": {
+   "int8_mode": 0.0199,
+   "fp16_mode": 0.0053,
+   "ratio": 3.75
+  },
+  "accuracy": {
+   "int8_prefill": "23/40",
+   "fp16_prefill": "25/40",
+   "delta_pp": 5.0
+  },
+  "verdict": "FAIL (P0 cross-mode failure) \u2014 MMLU drop -5.12 pp vs EXL3 traced to default INT8 prefill kernel bug, not the quant"
+ },
+ "concurrency_parity_c1_vs_c16": {
+  "result": "PASS \u2014 40/40 bit-identical, max delta_logprob 0.0000"
+ },
+ "fp16_prefill_700item_partial_audit": {
+  "mmlu_5shot_correct": 508,
+  "mmlu_5shot_total": 700,
+  "accuracy_pct": 72.57,
+  "exl3_4p17_baseline_pct": 72.2,
+  "status": "partial audit run (700/1000 items); full 1,000-item fixed-prefill MMLU run pending R141"
+ }
+}

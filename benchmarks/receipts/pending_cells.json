@@ -1,0 +1,20 @@
+{
+ "schema": "kroq_pending_cells_v1",
+ "snapshot_note": "LFM3 downstream source summary was last modified 2026-12-28 20:19:40 +01:00; an active LFM3 evaluation process was still running the 2.0bpw-zipf GSM8K task at snapshot time.",
+ "note": "Unmeasured cells are never fabricated or projected; listed here with the work stream expected to fill them.",
+ "R141_qwen4_fixed_prefill": [
+  "Qwen4-35B-A3B KroQ-v1 4.0bpw fixed-prefill MMLU 1,000 (5-shot, paired vs EXL3 4.17) \u2014 partial FP16-prefill audit already 508/700 = 72.57% vs EXL3 72.20%",
+  "Qwen4-35B-A3B KroQ-v1 3.0bpw cross-mode INT8-vs-FP16 prefill probe (40 items, ptok=400..2000) and fixed-prefill MMLU 1,000",
+  "Qwen4-35B-A3B KroQ-v1 4.0/3.0 full fixed-prefill fast trend re-run (ARC-C 500, GSM8K 300, HumanEval 164)"
+ ],
+ "R144_h200_muse30b_and_qwen4_healed": [
+  "Muse-Glimmer-1.5-30B KroQ-v1 4.0bpw: checkpoint export, sealed6 6-domain KL/PPL, 1x/2x B70 speed, downstream fast trend \u2014 TBD \u2014 H200 run in progress",
+  "Muse-Glimmer-1.5-30B KroQ-v1 3.0bpw: checkpoint export, sealed6 6-domain KL/PPL, 1x/2x B70 speed, downstream fast trend \u2014 TBD \u2014 H200 run in progress",
+  "Qwen4-35B-A3B KroQ-v1 healed 4.0 / 3.5 / 3.0bpw (Fisher-MCKP + Dual Forward-KL heal + Zipf): checkpoint export, quality, downstream, B70 speed \u2014 TBD \u2014 H200 run in progress"
+ ],
+ "additional_pending": [
+  "LFM3-1.7B KroQ-v1 2.0bpw-zipf GSM8K 300 and HumanEval 164 (in progress / not complete at snapshot; MMLU 1,000 and ARC-C 500 measured)",
+  "LFM3-1.7B KroQ-v1 2.0bpw plain downstream trend (MMLU/ARC-C/GSM8K/HumanEval) and cross-mode probes for all tiers",
+  "LFM3-1.7B 2.0bpw full-model sealed6 (only coarse 0.5bpw predecessor v3.3b baseline 396.33 mnat is in the receipt)"
+ ]
+}

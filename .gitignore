@@ -1,0 +1,24 @@
+# Build outputs and caches
+build/
+__pycache__/
+*.py[cod]
+*.o
+*.so
+*.a
+.pytest_cache/
+
+# Local artifacts and scratch
+work*/
+exports*/
+results/
+datasets/
+*.log
+*.tmp
+*.bak*
+*.safetensors
+*.bin
+
+# Environment
+.env
+.venv/
+venv/

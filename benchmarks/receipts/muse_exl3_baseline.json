@@ -1,0 +1,117 @@
+{
+ "schema": "kroq_receipt_muse_exl3_baseline_v1",
+ "source": "pareto_all_quants_master.json (Muse-Glimmer-1.5-30B, 2026-12-28T09:00:06Z) + _muse30b_exl3_matrix.json",
+ "exl3_4p0": {
+  "format": "EXL3 (mul1)",
+  "tier": "4.0 bpw",
+  "size_gib": 18.7576,
+  "quality": {
+   "sealed6_macro_kl_mnat": 8.1329,
+   "sealed6_micro_kl_mnat": 8.1329,
+   "sealed6_micro_kl_ci95_mnat": [
+    7.6711,
+    8.6174
+   ],
+   "sealed6_med_kl_mnat": 2.0824,
+   "sealed6_p95_kl_mnat": 30.4033,
+   "sealed6_p99_kl_mnat": 95.5653,
+   "sealed6_rev_kl_mnat": 8.2417,
+   "fidelity_pct": 99.19001,
+   "top1_pct": 96.9005,
+   "top5_pct": 99.9715,
+   "flips_p90_pct": 0.00611,
+   "flips_m025_pct": 0.57225,
+   "flips_m200_pct": 0.01222,
+   "ppl_teacher": 3.75801,
+   "ppl_quant": 3.77548,
+   "delta_ppl": 0.01747,
+   "delta_ppl_pct": 0.4649,
+   "n_tokens_pos1": 49104,
+   "per_domain_mnat": {
+    "wiki": 13.6622,
+    "code": 6.8661,
+    "math_stem": 4.541,
+    "structured_json": 4.3679,
+    "multilingual": 15.6028,
+    "chat_instruct": 3.7572
+   },
+   "per_domain_ppl_quant": {
+    "wiki": 7.66937,
+    "code": 2.59522,
+    "math_stem": 3.28303,
+    "structured_json": 2.63006,
+    "multilingual": 7.56256,
+    "chat_instruct": 2.2284
+   },
+   "per_domain_top1_pct": {
+    "wiki": 95.3812,
+    "code": 97.9961,
+    "math_stem": 97.2874,
+    "structured_json": 97.434,
+    "multilingual": 95.0391,
+    "chat_instruct": 98.2649
+   },
+   "eval_protocol": {
+    "batch_size": 1,
+    "accum_dtype": "float64",
+    "exact_full_vocab": true,
+    "scored_positions": "pos >= 1 (pos == 0 recorded separately)",
+    "teacher_logits_dtype": "bfloat16",
+    "quant_logits_dtype": "float16",
+    "act_mode": "a16",
+    "act_granularity": "none",
+    "bootstrap": "circular_blk32_n2000_seed1234_fp64",
+    "eval_logits_mode": "xe-serve --eval-prefill-logits (MuseGlimmerPipeline::forward all_logits=true chunk=32)"
+   }
+  },
+  "b70_1x_pp512": 2259.87,
+  "b70_1x_pp2048": 3251.54,
+  "b70_1x_pp4096": 3320.11,
+  "b70_1x_tg128": 35.3,
+  "b70_2x_tp2_tg128": 58.84,
+  "b70_2x_tp2_c16": 659.78,
+  "vram_gib": 20.46,
+  "status": "MEASURED_SEALED6_AND_SPEED"
+ },
+ "fitq2_3p0_quality_only": {
+  "format": "FITQ2",
+  "tier": "3.0 bpw",
+  "quality": {
+   "sealed6_macro_kl_mnat": 40.5783,
+   "per_domain_mnat": {
+    "wiki": 66.4482,
+    "code": 36.2944,
+    "math_stem": 19.032,
+    "structured_json": 21.6453,
+    "multilingual": 79.5997,
+    "chat_instruct": 20.4499
+   },
+   "med_kl_mnat": 9.918,
+   "ppl_quant": 3.86522,
+   "ppl_teacher": 3.75801,
+   "delta_ppl_pct": 2.85,
+   "top1_pct": 93.3,
+   "fidelity_pct": 96.02,
+   "act_mode": "a16",
+   "healed": false,
+   "note": "A16 macro 40.5783 mnat / A8 41.1172 mnat; zero delta between pre and post heal (best_step=0, HF #4 15391bf556 per scoreboard)."
+  },
+  "status": "MISSING_SPEED"
+ },
+ "kroq_v1_4p0": {
+  "status": "TBD \u2014 H200 run in progress",
+  "sealed6_macro_kl_mnat": null,
+  "size_gib": null,
+  "b70_1x": null,
+  "b70_2x_tp2": null,
+  "downstream": null
+ },
+ "kroq_v1_3p0": {
+  "status": "TBD \u2014 H200 run in progress",
+  "sealed6_macro_kl_mnat": null,
+  "size_gib": null,
+  "b70_1x": null,
+  "b70_2x_tp2": null,
+  "downstream": null
+ }
+}

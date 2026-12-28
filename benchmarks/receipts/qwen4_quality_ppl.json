@@ -1,0 +1,450 @@
+{
+ "schema": "kroq_receipt_qwen4_quality_ppl_v1",
+ "source": "pareto_all_quants_master.json + _qwen4_ppl_results.json (6-domain PPL, 2,048 tokens/domain, 12,282 scored tokens)",
+ "protocol": {
+  "domains": [
+   "wiki",
+   "code",
+   "math_stem",
+   "structured_json",
+   "multilingual",
+   "chat_instruct"
+  ],
+  "L": 2048,
+  "scored_tokens": 12282,
+  "teacher_reference": "EXL3 4.17 bpw fp16 prefill; no Qwen4 BF16 checkpoint available"
+ },
+ "models": [
+  {
+   "vocab_size": 248320,
+   "S": 6,
+   "L": 2048,
+   "total_scored_tokens": 12282,
+   "macro_mean_nll": 0.926928,
+   "macro_ppl": 2.5267,
+   "nan_inf_total": 0,
+   "per_domain_ppl": {
+    "wiki": 5.0048,
+    "code": 1.0611,
+    "math_stem": 1.2086,
+    "structured_json": 1.7542,
+    "multilingual": 8.297,
+    "chat_instruct": 2.7856
+   },
+   "label": "kroq_4p0"
+  },
+  {
+   "vocab_size": 248320,
+   "S": 6,
+   "L": 2048,
+   "total_scored_tokens": 12282,
+   "macro_mean_nll": 0.949966,
+   "macro_ppl": 2.5856,
+   "nan_inf_total": 0,
+   "per_domain_ppl": {
+    "wiki": 5.2585,
+    "code": 1.0909,
+    "math_stem": 1.2535,
+    "structured_json": 1.7543,
+    "multilingual": 8.3652,
+    "chat_instruct": 2.8318
+   },
+   "label": "kroq_3p0"
+  },
+  {
+   "vocab_size": 248320,
+   "S": 6,
+   "L": 2048,
+   "total_scored_tokens": 12282,
+   "macro_mean_nll": 0.924327,
+   "macro_ppl": 2.5202,
+   "nan_inf_total": 0,
+   "per_domain_ppl": {
+    "wiki": 5.0089,
+    "code": 1.0579,
+    "math_stem": 1.1915,
+    "structured_json": 1.7523,
+    "multilingual": 8.2535,
+    "chat_instruct": 2.8058
+   },
+   "label": "exl3_4p17_auto"
+  },
+  {
+   "vocab_size": 248320,
+   "S": 6,
+   "L": 2048,
+   "total_scored_tokens": 12282,
+   "macro_mean_nll": 0.922999,
+   "macro_ppl": 2.5168,
+   "nan_inf_total": 0,
+   "per_domain_ppl": {
+    "wiki": 4.9972,
+    "code": 1.057,
+    "math_stem": 1.1925,
+    "structured_json": 1.7566,
+    "multilingual": 8.1793,
+    "chat_instruct": 2.8083
+   },
+   "label": "exl3_4p17_fp16"
+  }
+ ],
+ "deltas": {
+  "kroq_4p0_vs_exl3_4p17_fp16": {
+   "macro_delta_nll": 0.003929,
+   "ci95_half_nll": 0.007867,
+   "top1_agree_pct": 93.22,
+   "per_domain": {
+    "wiki": {
+     "delta_nll": 0.001527,
+     "se_nll": 0.013884,
+     "top1_agree_pct": 87.54
+    },
+    "code": {
+     "delta_nll": 0.003866,
+     "se_nll": 0.003889,
+     "top1_agree_pct": 99.36
+    },
+    "math_stem": {
+     "delta_nll": 0.013385,
+     "se_nll": 0.010086,
+     "top1_agree_pct": 96.78
+    },
+    "structured_json": {
+     "delta_nll": -0.001364,
+     "se_nll": 0.007092,
+     "top1_agree_pct": 95.02
+    },
+    "multilingual": {
+     "delta_nll": 0.014283,
+     "se_nll": 0.011676,
+     "top1_agree_pct": 88.37
+    },
+    "chat_instruct": {
+     "delta_nll": -0.008124,
+     "se_nll": 0.009156,
+     "top1_agree_pct": 92.23
+    }
+   }
+  },
+  "kroq_3p0_vs_exl3_4p17_fp16": {
+   "macro_delta_nll": 0.026966,
+   "ci95_half_nll": 0.011471,
+   "top1_agree_pct": 89.74,
+   "per_domain": {
+    "wiki": {
+     "delta_nll": 0.050973,
+     "se_nll": 0.017931,
+     "top1_agree_pct": 82.32
+    },
+    "code": {
+     "delta_nll": 0.031542,
+     "se_nll": 0.008042,
+     "top1_agree_pct": 98.68
+    },
+    "math_stem": {
+     "delta_nll": 0.04982,
+     "se_nll": 0.015279,
+     "top1_agree_pct": 95.21
+    },
+    "structured_json": {
+     "delta_nll": -0.001317,
+     "se_nll": 0.010682,
+     "top1_agree_pct": 92.23
+    },
+    "multilingual": {
+     "delta_nll": 0.022472,
+     "se_nll": 0.018556,
+     "top1_agree_pct": 80.9
+    },
+    "chat_instruct": {
+     "delta_nll": 0.008308,
+     "se_nll": 0.012425,
+     "top1_agree_pct": 89.11
+    }
+   }
+  },
+  "exl3_4p17_auto_vs_exl3_4p17_fp16": {
+   "macro_delta_nll": 0.001328,
+   "ci95_half_nll": 0.003727,
+   "top1_agree_pct": 97.14,
+   "per_domain": {
+    "wiki": {
+     "delta_nll": 0.002345,
+     "se_nll": 0.006329,
+     "top1_agree_pct": 94.87
+    },
+    "code": {
+     "delta_nll": 0.000867,
+     "se_nll": 0.001343,
+     "top1_agree_pct": 99.9
+    },
+    "math_stem": {
+     "delta_nll": -0.000902,
+     "se_nll": 0.004592,
+     "top1_agree_pct": 98.88
+    },
+    "structured_json": {
+     "delta_nll": -0.002473,
+     "se_nll": 0.003561,
+     "top1_agree_pct": 97.51
+    },
+    "multilingual": {
+     "delta_nll": 0.009022,
+     "se_nll": 0.006206,
+     "top1_agree_pct": 94.43
+    },
+    "chat_instruct": {
+     "delta_nll": -0.000891,
+     "se_nll": 0.004005,
+     "top1_agree_pct": 97.26
+    }
+   }
+  }
+ },
+ "rows": [
+  {
+   "format": "EXL3 (mul1)",
+   "tier": "4.17 bpw",
+   "size_gib": 19.404,
+   "quality": {
+    "ppl": 2.5168,
+    "ppl_auto_prefill_dtype": 2.5202,
+    "per_domain_ppl": {
+     "wiki": 4.9972,
+     "code": 1.057,
+     "math_stem": 1.1925,
+     "structured_json": 1.7566,
+     "multilingual": 8.1793,
+     "chat_instruct": 2.8083
+    },
+    "ppl_eval_tokens": 12282,
+    "niah_8k": true,
+    "niah_8k_prefill_tps": 10928.4,
+    "niah_8k_decode_tps": 133.5,
+    "niah_32k": true,
+    "niah_32k_prefill_tps": 10039.2,
+    "niah_32k_decode_tps": 129.6,
+    "tools_pass": "2/2",
+    "structured_json_pass": "2/2",
+    "quality_suite_pass": "5/6",
+    "quality_suite_failures": [
+     "spanish_instr"
+    ],
+    "note": "No sealed6 49K-token FP64 forward-KL for Qwen4 yet; quality is 6-domain PPL over 2,048-token/domain slices (12,282 scored tokens) + NIAH/tools/JSON/QA. PPL auto prefill-dtype delta vs fp16: +0.001328 NLL (CI95 \u00b10.003727, top1 agree 97.14%)."
+   },
+   "b70_1x_pp512": 7421.56,
+   "b70_1x_pp2048": 11105.88,
+   "b70_1x_pp4096": 11203.87,
+   "b70_1x_tg128": 134.37,
+   "b70_2x_tp2_tg128": 158.2,
+   "b70_2x_tp2_c16": 767.68,
+   "vram_gib": 18.48,
+   "status": "VERIFIED"
+  },
+  {
+   "format": "KroQ-v1",
+   "tier": "4.0 bpw",
+   "size_gib": 20.8974,
+   "quality": {
+    "ppl": 2.5267,
+    "per_domain_ppl": {
+     "wiki": 5.0048,
+     "code": 1.0611,
+     "math_stem": 1.2086,
+     "structured_json": 1.7542,
+     "multilingual": 8.297,
+     "chat_instruct": 2.7856
+    },
+    "ppl_eval_tokens": 12282,
+    "delta_nll_vs_exl3_4p17_fp16": 0.003929,
+    "ci95_half_nll": 0.007867,
+    "top1_agree_pct_vs_exl3": 93.22,
+    "per_domain_delta_nll_vs_exl3": {
+     "wiki": {
+      "delta_nll": 0.001527,
+      "se_nll": 0.013884,
+      "top1_agree_pct": 87.54
+     },
+     "code": {
+      "delta_nll": 0.003866,
+      "se_nll": 0.003889,
+      "top1_agree_pct": 99.36
+     },
+     "math_stem": {
+      "delta_nll": 0.013385,
+      "se_nll": 0.010086,
+      "top1_agree_pct": 96.78
+     },
+     "structured_json": {
+      "delta_nll": -0.001364,
+      "se_nll": 0.007092,
+      "top1_agree_pct": 95.02
+     },
+     "multilingual": {
+      "delta_nll": 0.014283,
+      "se_nll": 0.011676,
+      "top1_agree_pct": 88.37
+     },
+     "chat_instruct": {
+      "delta_nll": -0.008124,
+      "se_nll": 0.009156,
+      "top1_agree_pct": 92.23
+     }
+    },
+    "niah_8k": true,
+    "niah_8k_prefill_tps": 7267.8,
+    "niah_8k_decode_tps": 116.9,
+    "niah_32k": true,
+    "niah_32k_prefill_tps": 6908.1,
+    "niah_32k_decode_tps": 114.2,
+    "niah_32k_int8_kv": true,
+    "tools_pass": "2/2",
+    "structured_json_pass": "2/2",
+    "quality_suite_pass": "5/6",
+    "quality_suite_failures": [
+     "spanish_instr"
+    ],
+    "note": "Macro PPL delta vs EXL3 4.17 fp16: +0.003929 NLL, CI95 \u00b10.007867 (not statistically significant); top1 agreement 93.22%. QA 5/6; failures=['spanish_instr']."
+   },
+   "b70_1x_pp512": 4585.93,
+   "b70_1x_pp2048": 6933.15,
+   "b70_1x_pp4096": 7505.28,
+   "b70_1x_tg128": 113.94,
+   "b70_2x_tp2_tg128": 119.8,
+   "b70_2x_tp2_c16": 408.5,
+   "vram_gib": 18.12,
+   "status": "VERIFIED"
+  },
+  {
+   "format": "KroQ-v1",
+   "tier": "3.0 bpw",
+   "size_gib": 16.9838,
+   "quality": {
+    "ppl": 2.5856,
+    "per_domain_ppl": {
+     "wiki": 5.2585,
+     "code": 1.0909,
+     "math_stem": 1.2535,
+     "structured_json": 1.7543,
+     "multilingual": 8.3652,
+     "chat_instruct": 2.8318
+    },
+    "ppl_eval_tokens": 12282,
+    "delta_nll_vs_exl3_4p17_fp16": 0.026966,
+    "ci95_half_nll": 0.011471,
+    "top1_agree_pct_vs_exl3": 89.74,
+    "per_domain_delta_nll_vs_exl3": {
+     "wiki": {
+      "delta_nll": 0.050973,
+      "se_nll": 0.017931,
+      "top1_agree_pct": 82.32
+     },
+     "code": {
+      "delta_nll": 0.031542,
+      "se_nll": 0.008042,
+      "top1_agree_pct": 98.68
+     },
+     "math_stem": {
+      "delta_nll": 0.04982,
+      "se_nll": 0.015279,
+      "top1_agree_pct": 95.21
+     },
+     "structured_json": {
+      "delta_nll": -0.001317,
+      "se_nll": 0.010682,
+      "top1_agree_pct": 92.23
+     },
+     "multilingual": {
+      "delta_nll": 0.022472,
+      "se_nll": 0.018556,
+      "top1_agree_pct": 80.9
+     },
+     "chat_instruct": {
+      "delta_nll": 0.008308,
+      "se_nll": 0.012425,
+      "top1_agree_pct": 89.11
+     }
+    },
+    "niah_8k": true,
+    "niah_8k_prefill_tps": 7159.5,
+    "niah_8k_decode_tps": 109.1,
+    "niah_32k": true,
+    "niah_32k_prefill_tps": 6862.1,
+    "niah_32k_decode_tps": 106.4,
+    "tools_pass": "2/2",
+    "structured_json_pass": "2/2",
+    "quality_suite_pass": "5/6",
+    "quality_suite_failures": [
+     "logic_knights"
+    ],
+    "note": "Macro PPL delta vs EXL3 4.17 fp16: +0.026966 NLL, CI95 \u00b10.011471 (statistically significant worse); top1 agree 89.74%. QA 5/6; failures=['logic_knights']."
+   },
+   "b70_1x_pp512": 5.10022e3,
+   "b70_1x_pp2048": 7253.23,
+   "b70_1x_pp4096": 7770.36,
+   "b70_1x_tg128": 106.77,
+   "b70_2x_tp2_tg128": 112.86,
+   "b70_2x_tp2_c16": 378.86,
+   "vram_gib": 14.22,
+   "status": "VERIFIED"
+  },
+  {
+   "format": "EXL3 (mul1)",
+   "tier": "3.65 bpw",
+   "size_gib": null,
+   "quality": {
+    "net_kl_prose": 0.05688,
+    "net_kl_code": 0.07236,
+    "harness": "docs QUANTIZATION-TIERS \u00a72 WT2/Code \u0394KL (different harness)"
+   },
+   "b70_1x_pp512": null,
+   "b70_1x_pp2048": null,
+   "b70_1x_pp4096": null,
+   "b70_1x_tg128": null,
+   "b70_2x_tp2_tg128": null,
+   "b70_2x_tp2_c16": null,
+   "vram_gib": null,
+   "status": "MISSING_CHECKPOINT"
+  },
+  {
+   "format": "EXL3 (mul1)",
+   "tier": "3.17 bpw",
+   "size_gib": null,
+   "quality": {
+    "net_kl_prose": 0.09203,
+    "net_kl_code": 0.15793,
+    "harness": "docs QUANTIZATION-TIERS \u00a72 WT2/Code \u0394KL (different harness)"
+   },
+   "b70_1x_pp512": null,
+   "b70_1x_pp2048": null,
+   "b70_1x_pp4096": null,
+   "b70_1x_tg128": null,
+   "b70_2x_tp2_tg128": null,
+   "b70_2x_tp2_c16": null,
+   "vram_gib": null,
+   "status": "MISSING_CHECKPOINT"
+  },
+  {
+   "format": "EXL3 (mul1)",
+   "tier": "2.65 bpw",
+   "size_gib": null,
+   "quality": {
+    "net_kl_prose": 0.16408,
+    "net_kl_code": 0.2532,
+    "harness": "docs QUANTIZATION-TIERS \u00a72 WT2/Code \u0394KL (different harness)"
+   },
+   "b70_1x_pp512": null,
+   "b70_1x_pp2048": null,
+   "b70_1x_pp4096": null,
+   "b70_1x_tg128": null,
+   "b70_2x_tp2_tg128": null,
+   "b70_2x_tp2_c16": null,
+   "vram_gib": null,
+   "status": "MISSING_CHECKPOINT"
+  }
+ ],
+ "caveats": [
+  "Qwen4 checkpoints are data-free uniform, unhealed KroQ v1 4.0 / 3.0 bpw.",
+  "Harness differs from LFM3 sealed6 49,104-token FP64 forward-KL; do not compare absolute values across models."
+ ]
+}
