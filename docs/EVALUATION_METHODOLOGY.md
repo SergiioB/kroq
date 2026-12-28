@@ -87,7 +87,7 @@ The standard-library-only runner is [`eval/run_downstream_bench.py`](../eval/run
 
 ### 3.2 Server HTTP / Logprob Contract
 
-The runner targets an OpenAI-compatible `xe-serve` endpoint. Verified contract facts baked into the scorer:
+The runner targets any OpenAI-compatible HTTP inference endpoint (e.g. `xe-serve`, `vLLM`, `llama-server`). Key contract conventions baked into the scorer:
 
 - `echo: true` is rejected on `/v1/completions` (HTTP 400); choice scoring uses `max_tokens: 1`, `temperature: 0`, `logprobs: 20`.
 - `max_tokens: 0` is rejected everywhere.
@@ -185,6 +185,15 @@ Paired comparison reports `completion_tokens.ratio = candidate_mean / baseline_m
 - Prefill and decode are reported across context depths rather than a single `0K`/`8K` point when the release standard requires scaling curves.
 - Hardware provenance is explicit: `1×` or `2×` Intel Arc Pro B70 (`bmg_g31`), and any VRAM-capacity simulation is labeled as such, never as a native measurement on another card.
 
+### 4.5 Roofline & Batched-Scaling Diagnostics
+
+Runtime kernel optimization is measured against physical hardware ceilings rather than prior builds alone:
+
+- **Compute ceiling (`tok/s`):** `active_FLOPs_per_tok / measured_dense_TOPS`. On `1× Intel Arc Pro B70` (`32` Xe2 cores / `256` XMX engines, `608 GB/s` GDDR6), report achieved prefill throughput as a percentage of both nominal and measured dense matrix-engine roofs.
+- **Memory ceiling (`tok/s`):** `sustained_BW / active_bytes_per_tok` (or `BW × M / active_weight_GB` at batch `M`). Track effective memory bandwidth (`GB/s` and `%` of nominal DRAM BW) alongside token/s.
+- **Batched-scaling cliff detector (`C = 1, 2, 4, 8, 16, 32`):** sweep concurrency and flag any `M >= 2` path whose step latency (`step_ms = 1000 × C / tok/s(C)`) grows linearly with `C`, which exposes accidental fallback to scalar `M=1` kernels instead of grouped matrix-engine GEMM.
+- **Independent quality & speed gates:** every kernel speedup must independently pass `0-ULP` tile parity, `0 B` register spill, and the 40-item cross-mode logprob parity gate (§5); a faster kernel that fails parity is rejected.
+
 ---
 
 ## 5. Cross-Mode Prefill Parity Audit
@@ -213,7 +222,7 @@ Any of the following on identical weights is a **P0 silent kernel/runtime corrup
 
 ### 5.4 Documented Case Study: Qwen4-35B-A3B KroQ-v1 4.0 bpw (Unhealed)
 
-Source: `benchmarks/receipts/qwen4_crossmode_audit.json` and the downstream quality audit queue.
+Source: [`benchmarks/receipts/qwen4_crossmode_audit.json`](../benchmarks/receipts/qwen4_crossmode_audit.json).
 
 | Probe | Result |
 |---|---|
@@ -221,8 +230,8 @@ Source: `benchmarks/receipts/qwen4_crossmode_audit.json` and the downstream qual
 | Concurrency parity `C=1` vs `C=16` | **PASS**: `40/40` bit-identical, max `|Δlp| = 0.0000` |
 | FP16 prefill probe accuracy | `25/40` vs `EXL3` reference `23/40` |
 | MMLU 5-shot fast trend on default INT8 prefill | KroQ 4.0 `67.0%` (`670/1000`) vs EXL3 `72.2%` (`722/1000`): `-5.12 pp`, paired `b=62, c=113`, `p = 1.42e-4` (significant) |
-| Partial fixed-prefill MMLU audit (FP16 prefill) | **`508/700 = 72.57%`** vs EXL3 `72.20%` (700-item partial audit run) |
-| Full fixed-prefill MMLU 1,000 | **`TBD — R141`** (run pending after prefill kernel fix) |
+| Partial FP16-prefill MMLU sanity check (`700/1000`, subject-ordered) | `508/700` (`72.57%`) — non-paired partial subset only (not directly comparable to 1,000-item EXL3) |
+| Full paired fixed-prefill MMLU 1,000 | **`TBD`** (pending full paired re-run after prefill kernel fix) |
 
 **Interpretation:** the Qwen4 KroQ 4.0 MMLU gap was traced to a default INT8 prefill kernel bug, not to the quantization format. The full 1,000-item fixed-prefill run and the 3.0 bpw probe remain pending; do not claim final Qwen4 downstream parity until those complete.
 
@@ -234,5 +243,5 @@ Source: `benchmarks/receipts/qwen4_crossmode_audit.json` and the downstream qual
 2. **Zipf label:** `LFM3-1.7B-KroQ-2.0bpw-zipf` is `892,022,522 B` total (`0.8308 GiB`) with **`4.14509` linear `eff_bpw`**; the tied `524.3 MB` embedding is compressed by `KRZ1` and the linear body is reinvested to a `4.0 bpw` rate class. Calling it "2.0 bpw" without the linear `eff_bpw` is misleading.
 3. **Same-family baseline:** compare checkpoints on the same model family and same prompt protocol. Never compare Qwen4 downstream deltas against a BF16 baseline that does not exist on the host; use `EXL3 4.17` and state it.
 4. **Unhealed vs healed:** label `data-free uniform, unhealed` vs `healed (+0 B)` explicitly. Qwen4 current `4.0/3.0` downstream receipts are unhealed; healed checkpoints are pending.
-5. **Pending cells:** never fabricate, interpolate, or project an unmeasured cell. Every pending cell is marked `TBD — H200 run in progress` or `TBD — R141` as listed in [`benchmarks/receipts/pending_cells.json`](../benchmarks/receipts/pending_cells.json).
+5. **Pending cells:** never fabricate, interpolate, or project an unmeasured cell. Every unmeasured cell is marked `TBD` and tracked in [`benchmarks/receipts/pending_cells.json`](../benchmarks/receipts/pending_cells.json).
 6. **Provenance:** every table in `benchmarks/BENCHMARKS.md` cites its receipt JSON under `benchmarks/receipts/`; each receipt records its original measurement source and date.

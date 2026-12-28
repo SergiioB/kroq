@@ -3,7 +3,7 @@
 // kroq_trellis_cuda.cu — High-Speed CUDA C++ Viterbi Trellis Encoder +
 //                        Circular MSB-First Bit-Packer/Unpacker for KroQ v1.0
 //
-// Exact 0-ULP drop-in ABI compatible with r17_xefitq_v4/v4_wire_pack.c
+// Exact 0-ULP ABI compatible with the normative C11 codec (csrc/kroq_ref.c)
 // (`quantize_v4_wava_states_batch`) plus zero-copy GPU-pointer entry point
 // (`quantize_v4_wava_states_batch_dev`) and fast C/OpenMP circular bit
 // pack/unpack helpers for arbitrary 1/8 and 1/16 bpw Bresenham schedules.
@@ -36,7 +36,7 @@
 #define KROQ_MAX_WORDS       128
 
 // =========================================================================
-// Device Codebook Evaluation (0-ULP bit-exact vs xefitq_v4_codec.py)
+// Device Codebook Evaluation (0-ULP bit-exact vs csrc/kroq_ref.c)
 // =========================================================================
 __device__ __forceinline__ float v4_codebook_eval_f16_cuda(
     uint32_t s,

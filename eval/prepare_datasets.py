@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Download + normalize the four downstream benchmark datasets (tiny, CPU-only).
 
 Outputs canonical JSONL + raw parquet provenance in:
@@ -103,7 +104,7 @@ def download_single_stream(url: str, out: Path, force: bool = False) -> None:
         return
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".tmp")
-    req = urllib.request.Request(url, headers={"User-Agent": "xe-serve-downstream-eval/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "kroq-downstream-eval/1.0"})
     t0 = time.time()
     n = 0
     with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as f:

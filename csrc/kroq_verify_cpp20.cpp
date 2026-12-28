@@ -52,13 +52,6 @@ bool read_bin(const std::string& path, std::vector<T>& out) {
     return true;
 }
 
-template <typename T>
-bool read_optional(const std::string& path, std::vector<T>& out) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    return read_bin(path, out);
-}
-
 int verify_linear(const std::string& dir) {
     std::vector<uint32_t> hdr;
     std::vector<uint16_t> stream;

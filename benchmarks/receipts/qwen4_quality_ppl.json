@@ -379,7 +379,7 @@
     ],
     "note": "Macro PPL delta vs EXL3 4.17 fp16: +0.026966 NLL, CI95 \u00b10.011471 (statistically significant worse); top1 agree 89.74%. QA 5/6; failures=['logic_knights']."
    },
-   "b70_1x_pp512": 5.10022e3,
+   "b70_1x_pp512": 5100.22,
    "b70_1x_pp2048": 7253.23,
    "b70_1x_pp4096": 7770.36,
    "b70_1x_tg128": 106.77,
@@ -395,7 +395,7 @@
    "quality": {
     "net_kl_prose": 0.05688,
     "net_kl_code": 0.07236,
-    "harness": "docs QUANTIZATION-TIERS \u00a72 WT2/Code \u0394KL (different harness)"
+    "harness": "separate WT2/Code delta-KL harness (not directly comparable to 6-domain PPL)"
    },
    "b70_1x_pp512": null,
    "b70_1x_pp2048": null,
@@ -413,7 +413,7 @@
    "quality": {
     "net_kl_prose": 0.09203,
     "net_kl_code": 0.15793,
-    "harness": "docs QUANTIZATION-TIERS \u00a72 WT2/Code \u0394KL (different harness)"
+    "harness": "separate WT2/Code delta-KL harness (not directly comparable to 6-domain PPL)"
    },
    "b70_1x_pp512": null,
    "b70_1x_pp2048": null,
@@ -431,7 +431,7 @@
    "quality": {
     "net_kl_prose": 0.16408,
     "net_kl_code": 0.2532,
-    "harness": "docs QUANTIZATION-TIERS \u00a72 WT2/Code \u0394KL (different harness)"
+    "harness": "separate WT2/Code delta-KL harness (not directly comparable to 6-domain PPL)"
    },
    "b70_1x_pp512": null,
    "b70_1x_pp2048": null,

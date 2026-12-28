@@ -372,6 +372,57 @@ int kroq_decode_linear_matvec_header_f32(
     float *y_out
 );
 
+
+/* Normative 16x16 tensor-core tile permutation (perm_a / perm_i).
+ * For tile lane t in 0..31 (8 elements per lane):
+ *   r0 = (t % 4) * 2, r1 = r0 + 1, r2 = r0 + 8, r3 = r0 + 9
+ *   c0 = t / 4,       c1 = c0 + 8
+ *   perm_a[8*t + {0..7}] = {r0*16+c0, r1*16+c0, r2*16+c0, r3*16+c0,
+ *                           r0*16+c1, r1*16+c1, r2*16+c1, r3*16+c1}
+ * perm_i is the exact inverse permutation (perm_i[perm_a[x]] == x).
+ */
+void kroq_tensor_core_perm_256(uint8_t perm_a[KROQ_TILE_LEN], uint8_t perm_i[KROQ_TILE_LEN]);
+
+/* 16x16 tensor-core tiled KRQ1 linear matvec:
+ *   packed_w layout: [tiles_k, tiles_n, words_per_tile] where
+ *   tiles_k = k_pad / 16, tiles_n = n_pad / 16, and each 256-element tile
+ *   stores a [16(k), 16(n)] block permuted by perm_a.
+ * Computes y = g_scale * s_row * (svh * H_out(W_q * H_in(suh * x))).
+ */
+int kroq_decode_linear_matvec_tc16_f32(
+    const uint16_t *packed_w,
+    size_t n_pad,
+    size_t k_pad,
+    int state_bits,
+    int n16,
+    const float *x_in,
+    float *work_x,
+    const uint8_t *suh_bits,
+    const uint16_t *suh_f16,
+    int h_in_mode,
+    int h_out_mode,
+    const uint16_t *svh_f16,
+    const float *s_row_f32,
+    size_t n_out,
+    float g_scale,
+    int use_3600_i8,
+    float *y_out
+);
+
+int kroq_decode_linear_matvec_tc16_header_f32(
+    const kroq_header_t *hdr,
+    const uint16_t *stream_w,
+    const float *x_in,
+    float *work_x,
+    const void *suh_data,
+    int h_in_mode,
+    const uint16_t *svh_f16,
+    const float *s_row_f32,
+    float g_scale,
+    int use_3600_i8,
+    float *y_out
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

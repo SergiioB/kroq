@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kroq"
+version = "1.0.0"
+description = "KroQ: Clean-room Apache-2.0 2-sided Kronecker-Fisher Trellis Quantization (KRQ1/KRZ1)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+keywords = ["quantization", "llm", "trellis", "kronecker-fisher", "xe2", "cuda", "safetensors"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.1",
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+    "safetensors>=0.4",
+]
+
+[project.scripts]
+kroq-quant = "kroq.quant_cli:main"
+kroq-inspect = "kroq.inspect_cli:main"
+kroq-verify = "kroq.verify_cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]

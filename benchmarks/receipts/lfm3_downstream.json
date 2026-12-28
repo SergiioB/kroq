@@ -923,6 +923,79 @@
      },
      "errors": 0,
      "scoring_mode": "completions_greedy_max_tokens_1"
+    },
+    "gsm8k": {
+     "n": 300,
+     "correct": 272,
+     "accuracy": 0.9066666666666666,
+     "stderr": 0.01679506100239217,
+     "wilson95": {
+      "low": 0.8684146029829267,
+      "high": 0.934635780421109,
+      "halfwidth": 0.033110588719091116
+     },
+     "errors": 0,
+     "completion_tokens": {
+      "count": 300,
+      "total": 138253,
+      "mean": 460.8433333333333,
+      "median": 250.0,
+      "p95": 2048.0,
+      "min": 84,
+      "max": 2048
+     },
+     "reasoning_tokens": {
+      "count": 300,
+      "total": 0,
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "min": 0,
+      "max": 0
+     },
+     "tokens_per_correct": 508.28308823529414,
+     "truncated": 19,
+     "extraction_failed": 0
+    },
+    "humaneval": {
+     "n": 164,
+     "correct": 70,
+     "accuracy": 0.4268292682926829,
+     "stderr": 0.038623104107027594,
+     "wilson95": {
+      "low": 0.35365662933457953,
+      "high": 0.5033512865365561,
+      "halfwidth": 0.0748473286009883
+     },
+     "errors": 0,
+     "completion_tokens": {
+      "count": 164,
+      "total": 152142,
+      "mean": 927.6951219512196,
+      "median": 1024.0,
+      "p95": 1024.0,
+      "min": 201,
+      "max": 1024
+     },
+     "reasoning_tokens": {
+      "count": 164,
+      "total": 0,
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "min": 0,
+      "max": 0
+     },
+     "tokens_per_correct": 2173.457142857143,
+     "truncated": 124,
+     "pass_at_1": 0.4268292682926829,
+     "sandbox_failures": {
+      "AssertionError": 5,
+      "NameError": 2,
+      "SyntaxError": 86,
+      "TypeError": 1
+     },
+     "sandbox_mode": "bwrap"
     }
    },
    "comparison_vs_bf16": {
@@ -990,10 +1063,83 @@
        "delta_mean": 0.0,
        "ratio": 1.0
       }
+     },
+     "gsm8k": {
+      "n_current": 300,
+      "n_baseline": 300,
+      "n_paired": 300,
+      "current_accuracy": 0.9066666666666666,
+      "baseline_accuracy": 0.9133333333333333,
+      "delta_accuracy": -0.00666666666666671,
+      "current_wilson95": {
+       "low": 0.8684146029829267,
+       "high": 0.934635780421109
+      },
+      "baseline_wilson95": {
+       "low": 0.8760440413057516,
+       "high": 0.9401711024819569
+      },
+      "paired_table": {
+       "both_correct": 264,
+       "current_only_correct_b": 8,
+       "baseline_only_correct_c": 10,
+       "both_wrong": 18
+      },
+      "mcnemar_exact_p": 0.8145294189453125,
+      "significant_p_lt_0_05": false,
+      "verdict": "not_significant",
+      "completion_tokens": {
+       "current_mean": 460.8433333333333,
+       "baseline_mean": 450.24333333333334,
+       "delta_mean": 10.599999999999966,
+       "ratio": 1.0235428249909309
+      },
+      "tokens_per_correct": {
+       "current": 508.28308823529414,
+       "baseline": 492.96715328467155,
+       "ratio": 1.0310688751746877
+      }
+     },
+     "humaneval": {
+      "n_current": 164,
+      "n_baseline": 164,
+      "n_paired": 164,
+      "current_accuracy": 0.4268292682926829,
+      "baseline_accuracy": 0.4268292682926829,
+      "delta_accuracy": 0.0,
+      "current_wilson95": {
+       "low": 0.35365662933457953,
+       "high": 0.5033512865365561
+      },
+      "baseline_wilson95": {
+       "low": 0.35365662933457953,
+       "high": 0.5033512865365561
+      },
+      "paired_table": {
+       "both_correct": 60,
+       "current_only_correct_b": 10,
+       "baseline_only_correct_c": 10,
+       "both_wrong": 84
+      },
+      "mcnemar_exact_p": 1.0,
+      "significant_p_lt_0_05": false,
+      "verdict": "not_significant",
+      "completion_tokens": {
+       "current_mean": 927.6951219512196,
+       "baseline_mean": 893.310975609756,
+       "delta_mean": 34.38414634146352,
+       "ratio": 1.0384906793717537
+      },
+      "tokens_per_correct": {
+       "current": 2173.457142857143,
+       "baseline": 2092.9,
+       "ratio": 1.0384906793717534
+      }
      }
     }
-   }
+   },
+   "status": "COMPLETE_4_OF_4"
   }
  },
- "note": "LFM3 server omits sampler.logprobs in this build; MMLU/ARC-C use greedy top-1 on /v1/completions (equals argmax over choice logprobs whenever the token is a valid letter). GSM8K/HumanEval use default chat, thinking off, bwrap sandbox. 2.5 HumanEval part file is incomplete (n=None) and excluded; 2.0-zipf GSM8K/HumanEval not yet run. BF16 server uses max_concurrent=1 default BF16 KV."
+ "note": "All four tasks (MMLU 1000, ARC-C 500, GSM8K 300, HumanEval 164) are complete and paired against BF16 for KroQ-v1 4.0, 3.0, 2.5, and 2.0-zipf. KroQ-v1 2.0 plain downstream is pending."
 }

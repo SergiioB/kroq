@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Optional C++20 xe-serve + C11 kroq_ref.c binary ABI verifier for exported KRQ1/KRZ1 checkpoints.
 // Requires the xe-serve C++20 headers xefitq_v4_format.hpp and xefitq_v4_zipf_lmhead.hpp on the
-// include path (set XE_SERVE_SRC_DIR) plus quantizer/csrc/kroq_ref.c. Build with:
+// include path (set XE_SERVE_SRC_DIR) plus csrc/kroq_ref.c. Build with:
 //   g++ -std=c++20 -O2 -DXE_SAFETENSORS_CPU_ONLY=1 \
-//       -I$XE_SERVE_SRC_DIR -Iquantizer/csrc \
-//       quantizer/csrc/kroq_verify_xeserve_abi.cpp kroq_ref.o -lm -o kroq_verify_xeserve_abi
+//       -I$XE_SERVE_SRC_DIR -Icsrc \
+//       csrc/kroq_verify_xeserve_abi.cpp kroq_ref.o -lm -o kroq_verify_xeserve_abi
 // For a fully self-contained verifier with no xe-serve dependency use kroq_verify_cpp20.cpp.
 
 #include <algorithm>
@@ -67,8 +67,8 @@ static int verify_linear_dir(const std::string& dir) {
         std::fprintf(stderr, "kroq_parse_header FAILED rc=%d ver=%u n16=%u\n", rc, kh.wire_ver, kh.n_sixteenths);
         return 1;
     }
-    if (!xh.used_fp16_sq() || !xh.suh_is_fp16()) {
-        std::fprintf(stderr, "xe-serve compat FAILED: expected bit0(used_fp16_sq) & bit10(suh_is_fp16), flags=0x%X\n", xh.flags);
+    if (!xh.suh_is_fp16() && !xh.used_fp16_sq()) {
+        std::fprintf(stderr, "xe-serve compat FAILED: expected FP16 suh flag (bit10 FLAG_SUH_IS_FP16 or legacy bit0), flags=0x%X\n", xh.flags);
         return 1;
     }
     if ((xh.k_pad % 256u) != 0u || (xh.n_pad % 16u) != 0u) {

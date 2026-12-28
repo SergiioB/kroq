@@ -1,0 +1,534 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Comprehensive unit & end-to-end tests for the KroQ Python package & CLIs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from safetensors.numpy import save_file
+
+from kroq.codec import (
+    LUT_3INST,
+    LUT_CUBIC02,
+    build_lut_3600_i8,
+    build_lut_f16bits,
+    build_lut_f32,
+    decode_linear_matvec_f32,
+    fwht_blocks_f32,
+    pack_tile_n16,
+    quantize_a8_row_f32,
+    unpack_tile_n16,
+)
+from kroq.format import (
+    COMPAT_MAGIC_XEV4,
+    COMPAT_MAGIC_XEZ4,
+    COMPAT_WIRE_VER_V4,
+    COMPAT_WIRE_VER_V4P1,
+    FLAG_A8_BIAS_CAL,
+    FLAG_FRAC_BRESENHAM,
+    FLAG_HAS_DEAD_ROWS,
+    FLAG_HAS_G_SCALE,
+    FLAG_HAS_S_ROW,
+    FLAG_LEVER_F_OPT,
+    FLAG_MOE_4K_SLAB,
+    FLAG_MOE_ROUTER_MCKP,
+    FLAG_SUH_IS_FP16,
+    FLAG_USE_H128_OUT,
+    FLAG_USED_FP16_SQ,
+    FLAG_ZEROSLM_3600,
+    FORBIDDEN_MAGIC_4VEX,
+    KRZ1_FLAG_REAL_TRELLIS,
+    MAGIC_KRQ1,
+    MAGIC_KRZ1,
+    WIRE_VER,
+    ZIPF_BLOCK_ROWS,
+    flags_suh_is_fp16,
+    validate_zipf_tier_offsets,
+    zipf_num_blocks,
+    bresenham_mask16,
+    build_header,
+    build_zipf_header,
+    is_4k_aligned,
+    moe_raw_payload_bytes,
+    pack_wire_descriptor,
+    parse_header,
+    parse_zipf_header,
+    unpack_wire_descriptor,
+)
+from kroq.inspect_cli import inspect_path
+from kroq.inspect_cli import main as inspect_main
+from kroq.quant import (
+    allocate_mckp_1_8_rates,
+    quantize_linear_matrix,
+    quantize_safetensors_checkpoint,
+    verify_checkpoint_0ulp,
+)
+from kroq.quant_cli import main as quant_main
+from kroq.verify_cli import main as verify_main
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+GOLDEN_PATH = REPO_ROOT / "csrc" / "golden_vectors.json"
+
+
+def test_golden_lut_digests_exact() -> None:
+    gv = json.loads(GOLDEN_PATH.read_text())
+    checks = [
+        ("b16_cubic02_f16_le", build_lut_f16bits(16, LUT_CUBIC02).tobytes()),
+        ("b16_cubic02_f32_le", build_lut_f32(16, LUT_CUBIC02).tobytes()),
+        ("b16_3inst_f16_le", build_lut_f16bits(16, LUT_3INST).tobytes()),
+        ("b16_3inst_f32_le", build_lut_f32(16, LUT_3INST).tobytes()),
+        ("b16_0x3600_i8", build_lut_3600_i8(16).tobytes()),
+        ("b18_cubic02_f16_le", build_lut_f16bits(18, LUT_CUBIC02).tobytes()),
+        ("b18_cubic02_f32_le", build_lut_f32(18, LUT_CUBIC02).tobytes()),
+        ("b18_3inst_f16_le", build_lut_f16bits(18, LUT_3INST).tobytes()),
+        ("b18_3inst_f32_le", build_lut_f32(18, LUT_3INST).tobytes()),
+        ("b18_0x3600_i8", build_lut_3600_i8(18).tobytes()),
+    ]
+    for name, raw in checks:
+        assert hashlib.sha256(raw).hexdigest() == gv["lut_sha256"][name]
+
+
+def test_bresenham_masks_and_all_57_rates_roundtrip() -> None:
+    expected = {
+        0: 0x0000,
+        2: 0x8080,
+        4: 0x8888,
+        6: 0xA4A4,
+        8: 0xAAAA,
+        10: 0xDADA,
+        12: 0xEEEE,
+        14: 0xFEFE,
+    }
+    for p, m in expected.items():
+        got = bresenham_mask16(p)
+        assert got == m
+        assert (got >> 8) == (got & 0xFF)  # period-8 symmetry
+
+    rng = np.random.default_rng(7)
+    for n16 in range(24, 81):
+        pw = rng.integers(0, 65536, size=n16, dtype=np.uint16)
+        unp = unpack_tile_n16(pw, state_bits=16, n16=n16)
+        rt = pack_tile_n16(unp["states"], n16=n16)
+        assert np.array_equal(pw, rt)
+        # GLM-5.3 MoE 4 KiB slab alignment exact across all 57 rates
+        assert is_4k_aligned(moe_raw_payload_bytes(98304, n16))
+
+
+def test_headers_krq1_krz1_and_legacy_compat() -> None:
+    # Canonical KRQ1 at 3.125 bpw (n16=50)
+    raw = build_header(2048, 2048, 2048, 2048, 16, 50)
+    assert int(raw[0]) == MAGIC_KRQ1
+    assert int(raw[1]) == WIRE_VER
+    hdr = parse_header(raw, allow_legacy_compat=False)
+    assert hdr.n_sixteenths == 50
+    assert hdr.bpw == 3.125
+    assert not hdr.is_legacy_compat
+
+    # Wire descriptor bijection over all 256 combinations
+    for cb in range(4):
+        for n16 in range(24, 88):
+            b = pack_wire_descriptor(cb, n16)
+            cb2, n16_2 = unpack_wire_descriptor(b)
+            assert (cb2, n16_2) == (cb, n16)
+
+    # Legacy XEV4 v4 (frac=1 -> +0.5 bpw => n16=56)
+    xev4_v4 = np.array(
+        [COMPAT_MAGIC_XEV4, COMPAT_WIRE_VER_V4, 128, 256, 128, 256, 16, 3, 1, 0, 56, 128],
+        dtype=np.uint32,
+    )
+    with pytest.raises(ValueError):
+        parse_header(xev4_v4, allow_legacy_compat=False)
+    hdr_c = parse_header(xev4_v4, allow_legacy_compat=True)
+    assert hdr_c.is_legacy_compat and hdr_c.n_sixteenths == 56 and hdr_c.bpw == 3.5
+
+    # Canonical KRZ1 (>4 GiB payload test) & legacy XEZ4
+    zraw = build_zipf_header(65536, 2048, 2048, 4, 16, 0x0B, 5_000_000_000, 524288)
+    assert int(zraw[0]) == MAGIC_KRZ1
+    zh = parse_zipf_header(zraw, allow_legacy_compat=False)
+    assert zh.total_payload_bytes == 5_000_000_000
+
+    xez4 = np.array(
+        [COMPAT_MAGIC_XEZ4, COMPAT_WIRE_VER_V4P1, 65536, 2048, 2048, 4, 16, 0x0B, 256, 12345678, 524288, 0],
+        dtype=np.uint32,
+    )
+    with pytest.raises(ValueError):
+        parse_zipf_header(xez4, allow_legacy_compat=False)
+    zh_c = parse_zipf_header(xez4, allow_legacy_compat=True)
+    assert zh_c.is_legacy_compat and zh_c.total_payload_bytes == 12345678
+
+
+def test_fwht_a8_and_linear_matvec() -> None:
+    rng = np.random.default_rng(123)
+    x = rng.standard_normal(256).astype(np.float32)
+    rt = fwht_blocks_f32(fwht_blocks_f32(x, 128), 128)
+    assert np.max(np.abs(rt - x)) < 1e-5
+
+    q, sc = quantize_a8_row_f32(x)
+    assert q.dtype == np.int8
+    assert np.all(q >= -127) and np.all(q <= 127)
+    assert np.max(np.abs(q.astype(np.float32) * sc - x)) <= sc * 0.51 + 1e-6
+
+    w = rng.standard_normal((128, 256)).astype(np.float32) * 0.05
+    res = quantize_linear_matrix(w, prefix="layer0", n16=64, hadamard_dim=128)
+    assert res.sqnr_db > 15.0  # genuine trellis quantization quality at 4.0 bpw
+    y_f16 = decode_linear_matvec_f32(
+        res.packed, 128, 256, 16, 64, x,
+        suh_bits=res.suh, h_in_mode=128, h_out_mode=128,
+        svh_f16bits=res.svh, g_scale=float(res.g_scale[0]), use_3600_i8=False,
+    )
+    y_i8 = decode_linear_matvec_f32(
+        res.packed, 128, 256, 16, 64, x,
+        suh_bits=res.suh, h_in_mode=128, h_out_mode=128,
+        svh_f16bits=res.svh, g_scale=float(res.g_scale[0]), use_3600_i8=True,
+    )
+    y_ref = w @ x
+    # Both FP16 and 0x3600 INT8 closely track the unquantized matvec
+    assert np.corrcoef(y_f16, y_ref)[0, 1] > 0.98
+    assert np.corrcoef(y_i8, y_ref)[0, 1] > 0.98
+
+
+def test_mckp_1_8_allocator() -> None:
+    sens = {f"l{i}": (256 * 256, 1.0 + i * 2.0) for i in range(6)}
+    alloc = allocate_mckp_1_8_rates(sens, target_bpw=3.0)
+    assert all(n16 % 2 == 0 for n16 in alloc.values())
+    # More sensitive layers should receive >= rate of least sensitive layer
+    assert alloc["l5"] >= alloc["l0"]
+
+
+def test_end_to_end_quant_inspect_verify_clis(tmp_path: Path) -> None:
+    # 1. Synthetic checkpoint quant -> export KRQ1/KRZ1 -> 0-ULP verify
+    out_dir = tmp_path / "kroq_out"
+    rc = quant_main(["--synthetic-smoke", "--tier", "iso-zipf", "--output", str(out_dir)])
+    assert rc == 0
+    model_st = out_dir / "model.safetensors"
+    assert model_st.exists()
+
+    # 2. Zero-shard inspect
+    rep = inspect_path(model_st, allow_legacy_compat=False)
+    assert rep["magics"] == ["KRQ1", "KRZ1"]
+    assert rep["linear_layers"] == 3
+    assert rep["zipf_tables"] == 1
+    assert inspect_main([str(model_st), "--strict"]) == 0
+
+    # 3. Verify CLI (golden + checkpoint)
+    assert verify_main(["--golden-file", str(GOLDEN_PATH), "--checkpoint", str(model_st), "--strict"]) == 0
+
+    # 4. Dry-run mode on saved checkpoint
+    rng = np.random.default_rng(9)
+    raw_st = tmp_path / "raw.safetensors"
+    save_file({"w0.weight": rng.standard_normal((128, 256)).astype(np.float32)}, str(raw_st))
+    dry = quantize_safetensors_checkpoint(raw_st, tmp_path / "unused", tier="3.0", dry_run=True)
+    assert dry["dry_run"] is True
+    assert not (tmp_path / "unused").exists()
+
+
+def test_locked_v1_flags_4vex_stream_and_krz1_row_offsets(tmp_path: Path) -> None:
+    from safetensors.numpy import load_file
+
+    # 1. All canonical KRQ1 flag bits 0..11 & SUH_IS_FP16 (bit 10 set, bit 0 clear)
+    all_flags = (
+        FLAG_USED_FP16_SQ | FLAG_HAS_S_ROW | FLAG_HAS_DEAD_ROWS | FLAG_USE_H128_OUT
+        | FLAG_HAS_G_SCALE | FLAG_MOE_4K_SLAB | FLAG_ZEROSLM_3600 | FLAG_LEVER_F_OPT
+        | FLAG_A8_BIAS_CAL | FLAG_MOE_ROUTER_MCKP | FLAG_SUH_IS_FP16 | FLAG_FRAC_BRESENHAM
+    )
+    assert all_flags == 0x0FFF
+    raw = build_header(128, 256, 128, 256, 16, 50, flags=FLAG_SUH_IS_FP16 | FLAG_HAS_G_SCALE | FLAG_HAS_S_ROW)
+    hdr = parse_header(raw, allow_legacy_compat=False)
+    assert hdr.suh_is_fp16 is True
+    assert (hdr.flags & FLAG_USED_FP16_SQ) == 0
+    assert flags_suh_is_fp16(FLAG_SUH_IS_FP16) is True
+    assert flags_suh_is_fp16(FLAG_USED_FP16_SQ) is True
+    assert flags_suh_is_fp16(FLAG_HAS_G_SCALE | FLAG_HAS_S_ROW) is False
+
+    # 2. Forbidden magic 0x34564558 ("4VEX") explicitly rejected even with allow_legacy_compat=True
+    bad_4vex = raw.copy()
+    bad_4vex[0] = FORBIDDEN_MAGIC_4VEX
+    with pytest.raises(ValueError, match="4VEX"):
+        parse_header(bad_4vex, allow_legacy_compat=True)
+
+    zraw = build_zipf_header(512, 256, 256, 4, 16, 0x0F | KRZ1_FLAG_REAL_TRELLIS, 65536, 512)
+    zbad = zraw.copy()
+    zbad[0] = FORBIDDEN_MAGIC_4VEX
+    with pytest.raises(ValueError, match="4VEX"):
+        parse_zipf_header(zbad, allow_legacy_compat=True)
+    zh = parse_zipf_header(zraw, allow_legacy_compat=False)
+    assert (zh.z_flags & KRZ1_FLAG_REAL_TRELLIS) == 0x20
+
+    # 3. KRZ1 block_size=64 and uint32 cumulative ROW tier_offsets validation
+    assert ZIPF_BLOCK_ROWS == 64
+    assert zipf_num_blocks(64) == 1 and zipf_num_blocks(65) == 2
+    validate_zipf_tier_offsets(np.array([0, 32, 128, 320, 512], dtype=np.uint32), 4, 512)
+    with pytest.raises(ValueError):
+        validate_zipf_tier_offsets(np.array([0, 32, 128, 320, 512], dtype=np.uint64), 4, 512)
+    with pytest.raises(ValueError):
+        validate_zipf_tier_offsets(np.array([0, 6144, 21504, 46080, 64512], dtype=np.uint32), 4, 512)
+
+    # 4. Canonical .stream output + accepted .packed alias + uint32 row tier_offsets on disk
+    out_dir = tmp_path / "canonical_out"
+    assert quant_main(["--synthetic-smoke", "--tier", "iso-zipf", "--output", str(out_dir)]) == 0
+    tensors = load_file(str(out_dir / "model.safetensors"))
+    stream_keys = [k for k in tensors if k.endswith(".stream")]
+    assert len(stream_keys) == 3
+    toff = tensors["model.embed_tokens.kroq_zipf.tier_offsets"]
+    assert toff.dtype == np.uint32 and int(toff[0]) == 0 and int(toff[-1]) == 512
+    zh_disk = parse_zipf_header(tensors["model.embed_tokens.kroq_zipf.header"], allow_legacy_compat=False)
+    assert (zh_disk.z_flags & KRZ1_FLAG_REAL_TRELLIS) == 0x20
+
+    # Rename .stream -> .packed alias and confirm verify_checkpoint_0ulp still passes
+    aliased = {(k[:-7] + ".packed" if k.endswith(".stream") else k): v for k, v in tensors.items()}
+    alias_st = tmp_path / "alias_packed.safetensors"
+    save_file(aliased, str(alias_st))
+    vrep = verify_checkpoint_0ulp(alias_st, allow_legacy_compat=False)
+    assert vrep["linear_layers"] == 3 and vrep["zipf_tables"] == 1
+
+
+def test_audit29_fix1_backward_fisher_and_kf_lagrangian_mckp(tmp_path: Path) -> None:
+    """Backward Fisher guard: reject forward E[y^2], enforce true backward Fisher & kf_lagrangian_sum_kl_v1."""
+    from safetensors.numpy import save_file
+    from kroq.quant import (
+        check_backward_fisher_dy_valid,
+        quantize_safetensors_checkpoint,
+        solve_kf_lagrangian_mckp_v1,
+    )
+
+    shapes = {
+        "layers.0.conv.out_proj.weight": (128, 256),
+        "layers.0.feed_forward.w1.weight": (128, 256),
+        "layers.0.self_attn.v_proj.weight": (128, 256),
+    }
+    # Simulate sensitivity inversion: conv.out_proj has huge backward Fisher, small forward H_x;
+    # feed_forward.w1 has tiny backward Fisher, large forward H_x.
+    h_map = {
+        "layers.0.conv.out_proj.weight": np.full(256, 1e-5, dtype=np.float32),
+        "layers.0.feed_forward.w1.weight": np.full(256, 7e-2, dtype=np.float32),
+        "layers.0.self_attn.v_proj.weight": np.full(256, 5e-3, dtype=np.float32),
+    }
+    dy_true = {
+        "layers.0.conv.out_proj.weight": np.full(128, 2e-2, dtype=np.float32),
+        "layers.0.feed_forward.w1.weight": np.full(128, 2e-7, dtype=np.float32),
+        "layers.0.self_attn.v_proj.weight": np.full(128, 5e-5, dtype=np.float32),
+    }
+    w_frob = {k: 100.0 for k in shapes}
+
+    # 1. Fail-closed rejection when dy_is_backward=False (forward E[y^2])
+    ok_bad, reason_bad = check_backward_fisher_dy_valid(dy_true, list(shapes), dy_is_backward=False)
+    assert ok_bad is False and "E[y^2]" in reason_bad
+    fb = solve_kf_lagrangian_mckp_v1(shapes, h_map, dy_true, target_bpw=2.0, dy_is_backward=False)
+    assert fb["mode"] == "uniform_fallback"
+
+    # 2. Reject negative / NaN / zero-collapsed backward Fisher
+    bad_dy = dict(dy_true)
+    bad_dy["layers.0.conv.out_proj.weight"] = np.full(128, -1.0, dtype=np.float32)
+    assert check_backward_fisher_dy_valid(bad_dy, list(shapes), dy_is_backward=True)[0] is False
+
+    # 3. True backward Fisher uses kf_lagrangian_sum_kl_v1, respects safe >=1.75 floor, and beats uniform
+    plan = solve_kf_lagrangian_mckp_v1(
+        shapes, h_map, dy_true, target_bpw=2.0, weight_frob_sq_map=w_frob, dy_is_backward=True
+    )
+    assert plan["mode"] == "kf_lagrangian_sum_kl_v1"
+    assign = plan["layer_assignments"]
+    assert all(r >= 1.75 for r in assign.values())
+    assert plan["trellis_bpw"] <= 2.0 + 1e-6
+    assert assign["layers.0.self_attn.v_proj.weight"] > assign["layers.0.feed_forward.w1.weight"]
+    assert assign["layers.0.conv.out_proj.weight"] > assign["layers.0.feed_forward.w1.weight"]
+    assert plan["predicted_kl_ratio_vs_uniform"] < 0.87  # 0.859 on 3 equal-shape layers with >=1.75 floor
+
+    # 4. End-to-end checkpoint quantizer rejects dy_is_backward=False fail-closed
+    rng = np.random.default_rng(29)
+    raw_st = tmp_path / "raw_f1.safetensors"
+    save_file({k: rng.standard_normal(sh).astype(np.float32) * 0.02 for k, sh in shapes.items()}, str(raw_st))
+    with pytest.raises(ValueError, match="dy_is_backward=False"):
+        quantize_safetensors_checkpoint(
+            raw_st, tmp_path / "bad_out", tier="2.0", h_map=h_map, dy_map=dy_true, dy_is_backward=False
+        )
+    ok_man = quantize_safetensors_checkpoint(
+        raw_st, tmp_path / "ok_out", tier="2.0", h_map=h_map, dy_map=dy_true, dy_is_backward=True, zipf_mckp=False
+    )
+    assert ok_man["plan"]["mckp_mode"] == "kf_lagrangian_sum_kl_v1"
+
+
+def test_audit29_fix2_no_fp16_sq_double_scaling_clean_fp16_inscale() -> None:
+    """FP16 suh contract: use_fp16_sq=False default, zero double-scaling, clean fp16_inscale."""
+    from kroq.codec import fwht_blocks_f32, unpack_batch_n16
+    from kroq.quant import quantize_linear_matrix
+
+    rng = np.random.default_rng(292)
+    w = rng.standard_normal((128, 256)).astype(np.float32) * 0.05
+    in_scales = np.linspace(0.5, 2.5, 256, dtype=np.float32)
+
+    # 1. Passing use_fp16_sq=True fails closed
+    with pytest.raises(ValueError, match="use_fp16_sq=True is disabled"):
+        quantize_linear_matrix(w, "test.w", n16=48, use_fp16_sq=True)
+
+    # 2. Clean fp16_inscale sets FLAG_SUH_IS_FP16 (bit 10) with FLAG_USED_FP16_SQ (bit 0) CLEAR
+    res = quantize_linear_matrix(w, "test.w", n16=48, in_scales=in_scales, use_fp16_sq=False, seed=7)
+    hdr = parse_header(res.header, allow_legacy_compat=False)
+    assert res.used_fp16_sq is False
+    assert res.suh_mode == "fp16_inscale"
+    assert (hdr.flags & FLAG_USED_FP16_SQ) == 0
+    assert (hdr.flags & FLAG_SUH_IS_FP16) != 0
+    assert hdr.suh_is_fp16 is True
+    assert res.suh.dtype == np.uint16 and res.suh.shape == (256,)
+
+    # 3. Verify disk-reconstructed W matches in-RAM recon_f32 (proves single-scale, NO double-scaling!)
+    unp = unpack_batch_n16(res.packed, state_bits=hdr.state_bits, n16=hdr.n_sixteenths)
+    w_rot = unp["f32"].reshape(128, 256) * res.svh.view(np.float16).astype(np.float32)[:, None]
+    w_rec = fwht_blocks_f32(w_rot.T, 128).T
+    w_rec = fwht_blocks_f32(w_rec, 128) * res.suh.view(np.float16).astype(np.float32)[None, :]
+    w_rec *= float(res.g_scale[0])
+    if res.s_row is not None:
+        w_rec *= res.s_row[:, None]
+    rel_err = float(np.linalg.norm(w_rec - res.recon_f32) / np.linalg.norm(res.recon_f32))
+    assert rel_err < 1e-5, f"Double-scaling or suh mismatch: rel_err={rel_err}"
+
+
+def test_audit29_fix3_healer_caches_bf16_teacher_and_improves() -> None:
+    """Forward-KL heal guard: BF16 teacher cached before overwrite, fail-closed self-teacher guard, heal_improved=True."""
+    from kroq.healer import heal_linear_stack_forward_kl
+
+    rng = np.random.default_rng(293)
+    orig = {
+        "l0": rng.standard_normal((32, 32)).astype(np.float32) * 0.25,
+        "l1": rng.standard_normal((16, 32)).astype(np.float32) * 0.25,
+    }
+    # Simulate quantization shrinkage/distortion on both layers
+    quant = {
+        "l0": orig["l0"] * np.float32(0.72) + rng.standard_normal((32, 32)).astype(np.float32) * 0.015,
+        "l1": orig["l1"] * np.float32(0.68) + rng.standard_normal((16, 32)).astype(np.float32) * 0.015,
+    }
+    calib_x = [rng.standard_normal((4, 32)).astype(np.float32) for _ in range(3)]
+
+    def fwd(wm: dict[str, np.ndarray], x: np.ndarray) -> np.ndarray:
+        h = np.tanh(x @ wm["l0"].T)
+        return h @ wm["l1"].T
+
+    # 1. Self-teacher bug MUST raise RuntimeError fail-closed
+    bad_teacher = [fwd(quant, x) for x in calib_x]
+    with pytest.raises(RuntimeError, match="self-teacher"):
+        heal_linear_stack_forward_kl(fwd, orig, quant, calib_x, teacher_logits_override=bad_teacher)
+
+    # 2. Clean healing caches BF16 teacher before overwrite and genuinely improves KL
+    healed, meta = heal_linear_stack_forward_kl(fwd, orig, quant, calib_x, steps=24, lr=0.25)
+    assert meta["teacher_cached_before_overwrite"] is True
+    assert meta["teacher_bf16_rounded"] is True
+    assert meta["val_score_before"] > 1e-4
+    assert meta["heal_improved"] is True
+    assert meta["val_score_after"] < meta["val_score_before"]
+    assert meta["extra_bytes"] == 0
+    assert set(healed.keys()) == set(quant.keys())
+
+
+def test_audit29_fix4_canonical_gate_proj_and_krq1_krz1(tmp_path: Path) -> None:
+    """Canonical layer naming: normalize self_attn.g_proj -> self_attn.gate_proj, drop duplicate passthrough, KRQ1/KRZ1 v1."""
+    from safetensors.numpy import load_file, save_file
+    from kroq.format import normalize_canonical_layer_name
+    from kroq.quant import quantize_safetensors_checkpoint
+
+    assert normalize_canonical_layer_name("model.layers.0.self_attn.g_proj.weight") == (
+        "model.layers.0.self_attn.gate_proj.weight"
+    )
+    rng = np.random.default_rng(294)
+    raw_st = tmp_path / "lfm3_like.safetensors"
+    save_file(
+        {
+            "model.layers.0.self_attn.g_proj.weight": rng.standard_normal((128, 256)).astype(np.float32) * 0.05,
+            "model.layers.0.self_attn.gate_proj.weight": rng.standard_normal((128, 256)).astype(np.float32) * 0.05,
+            "model.embed_tokens.weight": rng.standard_normal((512, 256)).astype(np.float32) * 0.02,
+        },
+        str(raw_st),
+    )
+    out_dir = tmp_path / "canon_gate_out"
+    man = quantize_safetensors_checkpoint(raw_st, out_dir, tier="3.0", zipf_mckp=True, verify_0ulp=True)
+    tensors = load_file(str(out_dir / "model.safetensors"))
+
+    assert not any(".self_attn.g_proj." in k for k in tensors)
+    assert "model.layers.0.self_attn.gate_proj.weight" not in tensors
+    assert "model.layers.0.self_attn.gate_proj.kroq.header" in tensors
+    hdr = parse_header(tensors["model.layers.0.self_attn.gate_proj.kroq.header"], allow_legacy_compat=False)
+    zh = parse_zipf_header(tensors["model.embed_tokens.kroq_zipf.header"], allow_legacy_compat=False)
+    assert hdr.magic == MAGIC_KRQ1 and hdr.wire_ver == 1
+    assert zh.magic == MAGIC_KRZ1 and zh.wire_ver == 1
+    assert man["verify"]["roundtrip_0ulp"] is True
+
+    # Verify strict verifier rejects non-canonical self_attn.g_proj keys if ever injected
+    bad_tensors = {
+        (k.replace(".self_attn.gate_proj.", ".self_attn.g_proj.") if ".self_attn.gate_proj." in k else k): v
+        for k, v in tensors.items()
+    }
+    bad_st = tmp_path / "bad_gproj.safetensors"
+    save_file(bad_tensors, str(bad_st))
+    with pytest.raises(ValueError, match="self_attn.g_proj"):
+        verify_checkpoint_0ulp(bad_st, allow_legacy_compat=False)
+
+
+def test_mxfp4_fp8_dequant_and_moe_4k_slab() -> None:
+    """Verify exact MXFP4 E2M1 + FP8 E4M3FN UE8M0 dequantizers (fail-closed) and 4 KiB MoE slab layout."""
+    from kroq.dequant import dequant_fp8_e4m3_ue8m0, dequant_mxfp4_e2m1_ue8m0, dequant_weight_array
+    from kroq.format import compute_moe_4k_slab_layout
+
+    # 1. MXFP4 E2M1 nibble pack: low=even (+1.5 -> 0x3), high=odd (-6.0 -> 0xF), scale e=128 (2.0)
+    q_mxfp4 = np.full((2, 16), 0xF3, dtype=np.uint8)
+    s_mxfp4 = np.full((2, 1), 128, dtype=np.uint8)
+    w4 = dequant_mxfp4_e2m1_ue8m0(q_mxfp4, s_mxfp4)
+    assert w4.shape == (2, 32) and np.all(w4[:, 0::2] == 3.0) and np.all(w4[:, 1::2] == -12.0)
+    assert np.array_equal(dequant_weight_array(q_mxfp4, s_mxfp4), w4)
+    with pytest.raises(ValueError, match="UE8M0"):
+        dequant_mxfp4_e2m1_ue8m0(q_mxfp4, np.full((2, 1), 255, dtype=np.uint8))
+
+    # 2. FP8 E4M3FN: 0x38 = 1.0, scale e=129 (4.0) => 4.0; reject 0x7F/0xFF NaN and e=255
+    q_fp8 = np.full((2, 32), 0x38, dtype=np.uint8)
+    s_fp8 = np.full((2, 1), 129, dtype=np.uint8)
+    w8 = dequant_fp8_e4m3_ue8m0(q_fp8, s_fp8)
+    assert w8.shape == (2, 32) and np.allclose(w8, 4.0)
+    q_nan = q_fp8.copy()
+    q_nan[0, 0] = 0x7F
+    with pytest.raises(ValueError, match="NaN"):
+        dequant_fp8_e4m3_ue8m0(q_nan, s_fp8)
+    with pytest.raises(ValueError, match="UE8M0"):
+        dequant_fp8_e4m3_ue8m0(q_fp8, np.full((2, 1), 255, dtype=np.uint8))
+
+    # 3. 4 KiB O_DIRECT slab layout: 0 B pad waste across ALL 21 1/8-bpw rungs [1.5..4.0]
+    for n16 in range(24, 65, 2):
+        qwen4 = compute_moe_4k_slab_layout(12288, n16, num_experts=256)
+        nemochonk = compute_moe_4k_slab_layout(24576, n16, num_experts=512)
+        assert qwen4["is_4k_aligned"] and qwen4["pad_waste_per_expert"] == 0
+        assert nemochonk["is_4k_aligned"] and nemochonk["pad_waste_per_expert"] == 0
+
+
+def test_tensor_core_perm_256_and_tc16_matvec():
+    import kroq
+
+    perm_a, perm_i = kroq.tensor_core_perm_256()
+    assert perm_a.shape == (256,) and perm_i.shape == (256,)
+    assert np.array_equal(perm_i[perm_a], np.arange(256, dtype=np.uint8))
+    assert np.array_equal(perm_a[perm_i], np.arange(256, dtype=np.uint8))
+    assert list(perm_a[:8]) == [0, 16, 128, 144, 8, 24, 136, 152]
+
+    rng = np.random.default_rng(12345)
+    n_pad, k_pad, n16 = 128, 256, 64
+    tiles_k, tiles_n = k_pad // 16, n_pad // 16
+    packed = rng.integers(0, 65536, size=(tiles_k * tiles_n, n16), dtype=np.uint16)
+    x = rng.standard_normal(k_pad).astype(np.float32)
+    suh_f16 = (0.8 + 0.3 * rng.random(k_pad)).astype(np.float16).view(np.uint16)
+    svh_f16 = (0.9 + 0.2 * rng.random(n_pad)).astype(np.float16).view(np.uint16)
+
+    y_tc16 = kroq.decode_linear_matvec_tc16_f32(
+        packed, n_pad, k_pad, 16, n16, x,
+        suh_f16=suh_f16, h_in=128, h_out=128, svh_f16=svh_f16, g_scale=1.25,
+    )
+    y_tc16_i8 = kroq.decode_linear_matvec_tc16_f32(
+        packed, n_pad, k_pad, 16, n16, x,
+        suh_f16=suh_f16, h_in=128, h_out=128, svh_f16=svh_f16, g_scale=1.25, use_3600_i8=True,
+    )
+    # Explicit reference via dense W_t reconstruction
+    q = kroq.unpack_batch_n16(packed, 16, n16)["f32"].astype(np.float32)
+    wt = q[:, perm_i].reshape(tiles_k, tiles_n, 16, 16).transpose(0, 2, 1, 3).reshape(k_pad, n_pad)
+    x_rot = kroq.fwht_blocks_f32(x * suh_f16.view(np.float16).astype(np.float32), 128)
+    y_ref = kroq.fwht_blocks_f32((x_rot @ wt).astype(np.float32), 128) * svh_f16.view(np.float16).astype(np.float32) * np.float32(1.25)
+    assert np.allclose(y_tc16, y_ref, atol=1e-4, rtol=1e-4)
+    assert np.all(np.isfinite(y_tc16_i8))
+    assert float(np.max(np.abs(y_tc16 - y_tc16_i8))) < 1.0

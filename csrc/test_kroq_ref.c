@@ -608,6 +608,116 @@ static int test_all_eighth_rungs_and_all_hmodes(void) {
     return fails;
 }
 
+
+static int test_tc16_tensor_core_perm_and_matvec(void) {
+    int fails = 0;
+    uint8_t perm_a[KROQ_TILE_LEN], perm_i[KROQ_TILE_LEN];
+    kroq_tensor_core_perm_256(perm_a, perm_i);
+
+    /* Verify exact bijection and inverse */
+    int seen[KROQ_TILE_LEN] = {0};
+    for (int i = 0; i < KROQ_TILE_LEN; i++) {
+        uint8_t a = perm_a[i];
+        if (seen[a]) {
+            fprintf(stderr, "FAIL perm_a duplicate at %d -> %u\n", i, a);
+            return 1;
+        }
+        seen[a] = 1;
+        if (perm_i[a] != (uint8_t)i || perm_a[perm_i[i]] != (uint8_t)i) {
+            fprintf(stderr, "FAIL perm_a/perm_i inverse mismatch at %d\n", i);
+            return 1;
+        }
+    }
+    /* Spot-check canonical lane-0 mapping: (r0=0,r1=1,r2=8,r3=9) x (c0=0,c1=8) */
+    const uint8_t exp0[8] = {0, 16, 128, 144, 8, 24, 136, 152};
+    for (int i = 0; i < 8; i++) {
+        if (perm_a[i] != exp0[i]) {
+            fprintf(stderr, "FAIL perm_a[%d]=%u expected %u\n", i, perm_a[i], exp0[i]);
+            fails++;
+        }
+    }
+
+    /* Verify tc16 tiled matvec matches explicit dense W_q * x_rot exactly */
+    const size_t N = 128, K = 256;
+    const int n16 = 64; /* 4.0 bpw */
+    const size_t tiles_k = K / 16u, tiles_n = N / 16u;
+    const size_t n_tiles = tiles_k * tiles_n;
+    const size_t words = (size_t)kroq_total_words_n16(n16);
+    uint16_t *pw = (uint16_t *)calloc(n_tiles * words, sizeof(uint16_t));
+    float *W_dense = (float *)calloc(N * K, sizeof(float));
+    if (!pw || !W_dense) { free(pw); free(W_dense); return 1; }
+
+    uint32_t rng = 0xCAFEBABEu;
+    for (size_t ti = 0; ti < n_tiles; ti++) {
+        for (size_t w = 0; w < words; w++) {
+            rng = rng * 1664525u + 1013904223u;
+            pw[ti * words + w] = (uint16_t)(rng >> 16);
+        }
+    }
+    float tile_f32[KROQ_TILE_LEN];
+    for (size_t tk = 0; tk < tiles_k; tk++) {
+        for (size_t tn = 0; tn < tiles_n; tn++) {
+            if (kroq_unpack_tile_n16(pw + (tk * tiles_n + tn) * words, 16, n16,
+                                     KROQ_LUT_CUBIC02, NULL, NULL, tile_f32, NULL) != KROQ_OK) {
+                fails++;
+            }
+            for (int p = 0; p < KROQ_TILE_LEN; p++) {
+                int pos = (int)perm_a[p];
+                size_t k = tk * 16u + (size_t)(pos >> 4);
+                size_t n = tn * 16u + (size_t)(pos & 15);
+                W_dense[n * K + k] = tile_f32[p];
+            }
+        }
+    }
+
+    float x[256], work[256], x_rot[256], y_tc16[128], y_ref[128], y_i8[128];
+    uint16_t suh_f16[256], svh_f16[128];
+    for (size_t k = 0; k < K; k++) {
+        x[k] = sinf((float)k * 0.13f);
+        suh_f16[k] = kroq_f32_to_fp16_rne(0.8f + 0.3f * cosf((float)k * 0.09f));
+        x_rot[k] = x[k] * kroq_fp16_to_f32(suh_f16[k]);
+    }
+    kroq_fwht_blocks_f32(x_rot, K, 128);
+    for (size_t n = 0; n < N; n++) {
+        svh_f16[n] = kroq_f32_to_fp16_rne(0.9f + 0.15f * sinf((float)n * 0.17f));
+        float acc = 0.0f;
+        for (size_t k = 0; k < K; k++) acc += W_dense[n * K + k] * x_rot[k];
+        y_ref[n] = acc;
+    }
+    kroq_fwht_blocks_f32(y_ref, N, 128);
+    for (size_t n = 0; n < N; n++) y_ref[n] *= kroq_fp16_to_f32(svh_f16[n]) * 1.25f;
+
+    uint32_t raw_hdr[12];
+    kroq_header_t hdr;
+    uint32_t flags = KROQ_FLAG_USE_H128_OUT | KROQ_FLAG_HAS_G_SCALE
+                   | KROQ_FLAG_ZEROSLM_3600 | KROQ_FLAG_SUH_IS_FP16;
+    if (kroq_build_header((uint32_t)N, (uint32_t)K, (uint32_t)N, (uint32_t)K,
+                          16u, (uint32_t)n16, flags, KROQ_CB_TRELLIS_B16, raw_hdr) != KROQ_OK) fails++;
+    if (kroq_parse_header(raw_hdr, 0, &hdr) != KROQ_OK) fails++;
+    if (kroq_decode_linear_matvec_tc16_header_f32(
+            &hdr, pw, x, work, suh_f16, KROQ_HMODE_H128,
+            svh_f16, NULL, 1.25f, 0, y_tc16) != KROQ_OK) fails++;
+    if (kroq_decode_linear_matvec_tc16_header_f32(
+            &hdr, pw, x, work, suh_f16, KROQ_HMODE_H128,
+            svh_f16, NULL, 1.25f, 1, y_i8) != KROQ_OK) fails++;
+
+    for (size_t n = 0; n < N; n++) {
+        if (fabsf(y_tc16[n] - y_ref[n]) > 1e-4f) {
+            fprintf(stderr, "FAIL tc16 matvec n=%zu got=%g ref=%g\n", n, y_tc16[n], y_ref[n]);
+            fails++;
+            break;
+        }
+        if (!isfinite(y_i8[n]) || fabsf(y_tc16[n] - y_i8[n]) > 1.0f) {
+            fprintf(stderr, "FAIL tc16 0x3600 i8 n=%zu f16=%g i8=%g\n", n, y_tc16[n], y_i8[n]);
+            fails++;
+            break;
+        }
+    }
+    free(pw);
+    free(W_dense);
+    return fails;
+}
+
 int main(void) {
     int f = 0;
     f += test_fp16_roundtrip();
@@ -618,6 +728,7 @@ int main(void) {
     f += test_fwht_a8_and_matvec();
     f += test_suh_is_fp16_gscale_srow();
     f += test_all_eighth_rungs_and_all_hmodes();
+    f += test_tc16_tensor_core_perm_and_matvec();
     if (f != 0) {
         fprintf(stderr, "KroQ C11 reference tests FAILED (%d failures)\n", f);
         return 1;
@@ -631,5 +742,6 @@ int main(void) {
     printf("  - H_128 FWHT involution + 0x4B400000 A8/V4 + linear matvec: PASS\n");
     printf("  - KROQ_FLAG_SUH_IS_FP16 (bit 10, bit 0 clear) + g_scale + s_row + bit-1 polarity: PASS\n");
     printf("  - All 21 1/8-bpw rungs [1.5..4.0] x h_mode {0,1,2} 0-ULP + MoE 4K slabs: PASS\n");
+    printf("  - 16x16 tensor-core perm_a/perm_i bijection + tc16 linear matvec parity: PASS\n");
     return 0;
 }

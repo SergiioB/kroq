@@ -2,9 +2,11 @@
 
 **Version:** `1.0` (`KRQ1` / `KRZ1`)  
 **License:** Apache-2.0 (`SPDX-License-Identifier: Apache-2.0`)  
-**Reference codec:** [`quantizer/csrc/kroq_ref.h`](../quantizer/csrc/kroq_ref.h), [`quantizer/csrc/kroq_ref.c`](../quantizer/csrc/kroq_ref.c), [`quantizer/csrc/test_kroq_ref.c`](../quantizer/csrc/test_kroq_ref.c)  
-**Golden vectors:** [`quantizer/csrc/golden_vectors.json`](../quantizer/csrc/golden_vectors.json)  
-**C++20 verifier:** [`quantizer/csrc/kroq_verify_cpp20.cpp`](../quantizer/csrc/kroq_verify_cpp20.cpp)
+**Reference codec:** [`csrc/kroq_ref.h`](../csrc/kroq_ref.h), [`csrc/kroq_ref.c`](../csrc/kroq_ref.c), [`csrc/test_kroq_ref.c`](../csrc/test_kroq_ref.c)  
+**Golden vectors:** [`csrc/golden_vectors.json`](../csrc/golden_vectors.json)  
+**C++20 verifier:** [`csrc/kroq_verify_cpp20.cpp`](../csrc/kroq_verify_cpp20.cpp)  
+**GPU kernels:** [`kernels/xe2/`](../kernels/xe2/) (Intel Xe2 OpenCL), [`kernels/cuda/`](../kernels/cuda/) (NVIDIA CUDA SM75–SM120)  
+**Formal proofs:** [`proofs/`](../proofs/) (334 machine-checked Lean 4 theorems, `0 sorry`)
 
 ---
 
@@ -12,7 +14,7 @@
 
 The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
 
-- A conforming `KroQ v1.0` decoder **MUST** produce bit-exact (`0-ULP`) circular trellis state extractions, `cubic_warp` binary16 codebook outputs, `0x3600` zero-SLM `int8` outputs, and `0x4B400000` `A8` / `k8v4` outputs matching [`kroq_ref.c`](../quantizer/csrc/kroq_ref.c) and the canonical SHA-256 digests in §11.
+- A conforming `KroQ v1.0` decoder **MUST** produce bit-exact (`0-ULP`) circular trellis state extractions, `cubic_warp` binary16 codebook outputs, `0x3600` zero-SLM `int8` outputs, and `0x4B400000` `A8` / `k8v4` outputs matching [`kroq_ref.c`](../csrc/kroq_ref.c) and the canonical SHA-256 digests in §11.
 - **IEEE-754 portability:** all normative arithmetic uses strict IEEE-754 binary16/binary32 round-to-nearest-even (RNE) with the exact hexadecimal constants below. Compilers **MUST NOT** enable `--use_fast_math` or `-ffast-math` on `fp16_fma_rne`, `0x3600`, or `0x4B400000` code paths.
 - **Clean-room boundary:** this specification and all source files in this repository are clean-room Apache-2.0. No third-party copyleft or non-commercial source is vendored.
 
@@ -66,7 +68,7 @@ Safetensors checkpoints store each quantized linear projection under tensor-key 
 
 **`suh` FP16 invariant (fail-closed):**
 - Whenever non-unit input scales exist (`in_scales != 1`), the exporter **MUST** write `suh` as exact FP16 `(su_full / g_scale).fp16()`, set `FLAG_SUH_IS_FP16` (bit 10 = `0x0400`), and keep `USED_FP16_SQ` (bit 0) clear.
-- It **MUST NOT** Binarize `suh` to `±1` signs when `in_scales != 1` (that silently drops the scales).
+- It **MUST NOT** binarize `suh` to `±1` signs when `in_scales != 1` (that silently drops the scales).
 - Readers decide FP16 vs bit-1 using `(flags & (FLAG_USED_FP16_SQ | FLAG_SUH_IS_FP16)) != 0`; the legacy bit-0 alias remains accepted for backward compatibility, while canonical writers always emit bit 10.
 - For diagnostics, `flags` bit 0 and bit 10 both being set is treated as the legacy SmoothQuant layout (`used_fp16_sq()` true); new exports never produce it.
 
@@ -74,9 +76,30 @@ Safetensors checkpoints store each quantized linear projection under tensor-key 
 - `desc[1:0]` = `codebook_id`: `0 = 3INST_LEGACY`, `1 = TRELLIS_B16` (default), `2 = TRELLIS_B18`, `3 = PAIR_ALULIGHT`.
 - `desc[7:2]` = `n16 - 24` (`0..63`, encoding `1.5000..5.4375 bpw` losslessly in one byte; `0xFF` sentinel for `n16 ∈ [88..96]`).
 
-**16×16 tensor-core tile layout (`_tensor_core_perm`):**
-- `KRQ1` linear streams exported by the canonical exporter use the EXL3-compatible `[tiles_k, tiles_n, n16]` `16×16` tile permutation (`tiles_k = k_pad / 16`, `tiles_n = n_pad / 16`, inverse permutation `perm_i`), with `H_in = H_128` applied after `suh` and `H_out = H_128` when `USE_H128_OUT` is set.
-- Logical evaluation: `y = g_scale · s_row ⊙ (svh ⊙ H_out(Qt_scaled^T @ H_in(suh ⊙ x)))`.
+**Tile layouts (`1×256` row-major vs `16×16` tensor-core `_tensor_core_perm`):**
+
+Every circular trellis tile encodes `256` weights (`n16` `uint16_t` words). Conforming engines support two well-defined tile-to-matrix mappings:
+
+1. **Row-major `1×256` layout** (`[n_pad, k_pad / 256, n16]`): each tile holds `256` consecutive input columns of one output row. Used by `KRZ1` Zipf row tables and by the standalone row-major reference codecs (`kroq_decode_linear_matvec_f32` in [`csrc/kroq_ref.c`](../csrc/kroq_ref.c), `decode_linear_matvec_f32` in [`python/kroq/codec.py`](../python/kroq/codec.py)).
+2. **Tensor-core `16×16` layout** (`[k_pad / 16, n_pad / 16, n16]`): each tile `(tk, tn)` holds a `16 × 16` `(k_local, n_local)` sub-block (`k_local ∈ [0..15]`, `n_local ∈ [0..15]`) stored in warp/subgroup register-friendly order via the bijective permutation `perm_a` / `perm_i` (matching the ExLlamaV3 `16×16` MMA tile layout). For lane `t ∈ [0..31]` (`8` elements per lane):
+
+```c
+for (int t = 0; t < 32; ++t) {
+    int r0 = (t & 3) * 2, r1 = r0 + 1, r2 = r0 + 8, r3 = r0 + 9;
+    int c0 = t >> 2,      c1 = c0 + 8;
+    int b  = t * 8;
+    perm_a[b + 0] = r0 * 16 + c0;  perm_a[b + 1] = r1 * 16 + c0;
+    perm_a[b + 2] = r2 * 16 + c0;  perm_a[b + 3] = r3 * 16 + c0;
+    perm_a[b + 4] = r0 * 16 + c1;  perm_a[b + 5] = r1 * 16 + c1;
+    perm_a[b + 6] = r2 * 16 + c1;  perm_a[b + 7] = r3 * 16 + c1;
+}
+/* Inverse permutation: for x in 0..255, perm_i[perm_a[x]] = x */
+```
+
+- **Spot-check vector (`t = 0`):** `perm_a[0..7] = [0, 16, 128, 144, 8, 24, 136, 152]`.
+- **Inverse indexing:** flat `16×16` row-major index `k_local * 16 + n_local` maps to trellis step `step = perm_i[k_local * 16 + n_local]` (equivalently, decoded trellis step `s` writes to `k_local = perm_a[s] >> 4`, `n_local = perm_a[s] & 15`).
+- **Reference implementations:** `kroq_tensor_core_perm_256` & `kroq_decode_linear_matvec_tc16_f32` in [`csrc/kroq_ref.c`](../csrc/kroq_ref.c) and `tensor_core_perm_256` & `decode_linear_matvec_tc16_f32` in [`python/kroq/`](../python/kroq/codec.py).
+- **Logical evaluation:** `y = g_scale · s_row ⊙ (svh ⊙ H_out(W_q @ H_in(suh ⊙ x)))` where `H_in = H_128` (or `H_16`) and `H_out = H_128` when `USE_H128_OUT` is set.
 
 ### 2.2 `KRZ1` Zipf-MCKP Vocabulary / `lm_head` Header (`12 × uint32_t` LE = 48 Bytes)
 
@@ -263,13 +286,13 @@ For MoE experts streamed via `O_DIRECT` + `io_uring`, metadata **MUST** be pinne
 | **`A8` / `k8v4`** | FP32 `+ 0x4B400000` | `__fadd_rn(..., 12582912.0f)` | IEEE RNE `+ 12582912.0f` |
 | **`s8 × s8` MAC** | XMX `dpas` (`0 B` spill) | `IMMA.16832.S8.S8` (`SM80+`) / `dp4a.s32.s32` (`SM75`) | Scalar FP32/INT8 |
 
-CUDA encoder source: [`quantizer/csrc/kroq_trellis_cuda.cu`](../quantizer/csrc/kroq_trellis_cuda.cu) (`sm_80` / `sm_89` / `sm_90`, with `cpu` host fallback; builds with strict IEEE flags).
+CUDA sources: [`kernels/cuda/kroq_cuda.cu`](../kernels/cuda/kroq_cuda.cu) (decode/prefill kernels + [`kernels/cuda/test_cuda_emu.cpp`](../kernels/cuda/test_cuda_emu.cpp) host emulator) and [`csrc/kroq_trellis_cuda.cu`](../csrc/kroq_trellis_cuda.cu) (Viterbi trellis encoder, `sm_80`/`sm_89`/`sm_90`, strict IEEE flags). Intel Xe2 OpenCL sources: [`kernels/xe2/kroq_decode.cl`](../kernels/xe2/kroq_decode.cl) and [`kernels/xe2/kroq_prefill.cl`](../kernels/xe2/kroq_prefill.cl).
 
 ---
 
 ## 11. Canonical SHA-256 Golden Test Vectors
 
-Full machine-readable JSON: [`quantizer/csrc/golden_vectors.json`](../quantizer/csrc/golden_vectors.json). Verified by [`test_kroq_ref.c`](../quantizer/csrc/test_kroq_ref.c) and the Python verification tools.
+Full machine-readable JSON: [`csrc/golden_vectors.json`](../csrc/golden_vectors.json). Verified by [`test_kroq_ref.c`](../csrc/test_kroq_ref.c) and the Python verification tools.
 
 | Codebook LUT | Elements | SHA-256 |
 |---|---:|---|

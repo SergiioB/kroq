@@ -1052,3 +1052,162 @@ int kroq_decode_linear_matvec_header_f32(
         y_out
     );
 }
+
+void kroq_tensor_core_perm_256(uint8_t perm_a[KROQ_TILE_LEN], uint8_t perm_i[KROQ_TILE_LEN]) {
+    uint8_t local_a[KROQ_TILE_LEN];
+    for (int t = 0; t < 32; t++) {
+        int r0 = (t & 3) * 2;
+        int r1 = r0 + 1;
+        int r2 = r0 + 8;
+        int r3 = r0 + 9;
+        int c0 = t >> 2;
+        int c1 = c0 + 8;
+        local_a[t * 8 + 0] = (uint8_t)(r0 * 16 + c0);
+        local_a[t * 8 + 1] = (uint8_t)(r1 * 16 + c0);
+        local_a[t * 8 + 2] = (uint8_t)(r2 * 16 + c0);
+        local_a[t * 8 + 3] = (uint8_t)(r3 * 16 + c0);
+        local_a[t * 8 + 4] = (uint8_t)(r0 * 16 + c1);
+        local_a[t * 8 + 5] = (uint8_t)(r1 * 16 + c1);
+        local_a[t * 8 + 6] = (uint8_t)(r2 * 16 + c1);
+        local_a[t * 8 + 7] = (uint8_t)(r3 * 16 + c1);
+    }
+    if (perm_a) {
+        for (int i = 0; i < KROQ_TILE_LEN; i++) perm_a[i] = local_a[i];
+    }
+    if (perm_i) {
+        for (int i = 0; i < KROQ_TILE_LEN; i++) perm_i[local_a[i]] = (uint8_t)i;
+    }
+}
+
+int kroq_decode_linear_matvec_tc16_f32(
+    const uint16_t *packed_w,
+    size_t n_pad,
+    size_t k_pad,
+    int state_bits,
+    int n16,
+    const float *x_in,
+    float *work_x,
+    const uint8_t *suh_bits,
+    const uint16_t *suh_f16,
+    int h_in_mode,
+    int h_out_mode,
+    const uint16_t *svh_f16,
+    const float *s_row_f32,
+    size_t n_out,
+    float g_scale,
+    int use_3600_i8,
+    float *y_out
+) {
+    if (!packed_w || !x_in || !work_x || !y_out) return KROQ_ERR_NULL;
+    if ((n_pad % 16u) != 0u || (k_pad % 16u) != 0u) return KROQ_ERR_DIMS;
+    if (state_bits != 16 && state_bits != 18) return KROQ_ERR_STATE_BITS;
+    int rc = kroq_validate_n16(n16);
+    if (rc != KROQ_OK) return rc;
+
+    for (size_t k = 0; k < k_pad; k++) work_x[k] = x_in[k];
+    if (suh_bits) {
+        kroq_apply_suh_bit1_f32(work_x, suh_bits, k_pad);
+    } else if (suh_f16) {
+        kroq_apply_suh_fp16_f32(work_x, suh_f16, k_pad);
+    }
+
+    int in_blk = (h_in_mode == KROQ_HMODE_H128) ? 128 : ((h_in_mode == KROQ_HMODE_H16) ? 16 : 1);
+    rc = kroq_fwht_blocks_f32(work_x, k_pad, in_blk);
+    if (rc != KROQ_OK) return rc;
+
+    uint8_t perm_a[KROQ_TILE_LEN];
+    kroq_tensor_core_perm_256(perm_a, NULL);
+
+    for (size_t n = 0; n < n_pad; n++) y_out[n] = 0.0f;
+
+    const size_t tiles_k = k_pad / 16u;
+    const size_t tiles_n = n_pad / 16u;
+    const size_t words = (size_t)kroq_total_words_n16(n16);
+    float tile_f32[KROQ_TILE_LEN];
+    int8_t tile_i8[KROQ_TILE_LEN];
+
+    for (size_t tk = 0; tk < tiles_k; tk++) {
+        const float *xk = work_x + tk * 16u;
+        for (size_t tn = 0; tn < tiles_n; tn++) {
+            const uint16_t *tp = packed_w + (tk * tiles_n + tn) * words;
+            float *yn = y_out + tn * 16u;
+            if (use_3600_i8) {
+                rc = kroq_unpack_tile_n16(tp, state_bits, n16, KROQ_LUT_CUBIC02,
+                                          NULL, NULL, NULL, tile_i8);
+                if (rc != KROQ_OK) return rc;
+                for (int p = 0; p < KROQ_TILE_LEN; p++) {
+                    int pos = (int)perm_a[p];
+                    int r = pos >> 4;
+                    int c = pos & 15;
+                    yn[c] += ((float)tile_i8[p] * KROQ_SCALE_3600_F32) * xk[r];
+                }
+            } else {
+                rc = kroq_unpack_tile_n16(tp, state_bits, n16, KROQ_LUT_CUBIC02,
+                                          NULL, NULL, tile_f32, NULL);
+                if (rc != KROQ_OK) return rc;
+                for (int p = 0; p < KROQ_TILE_LEN; p++) {
+                    int pos = (int)perm_a[p];
+                    int r = pos >> 4;
+                    int c = pos & 15;
+                    yn[c] += tile_f32[p] * xk[r];
+                }
+            }
+        }
+    }
+
+    int out_blk = (h_out_mode == KROQ_HMODE_H128) ? 128 : ((h_out_mode == KROQ_HMODE_H16) ? 16 : 1);
+    rc = kroq_fwht_blocks_f32(y_out, n_pad, out_blk);
+    if (rc != KROQ_OK) return rc;
+
+    for (size_t n = 0; n < n_pad; n++) {
+        float y = y_out[n];
+        if (svh_f16) y *= kroq_fp16_to_f32(svh_f16[n]);
+        if (s_row_f32 && n < n_out) y *= s_row_f32[n];
+        y_out[n] = y * g_scale;
+    }
+    return KROQ_OK;
+}
+
+int kroq_decode_linear_matvec_tc16_header_f32(
+    const kroq_header_t *hdr,
+    const uint16_t *stream_w,
+    const float *x_in,
+    float *work_x,
+    const void *suh_data,
+    int h_in_mode,
+    const uint16_t *svh_f16,
+    const float *s_row_f32,
+    float g_scale,
+    int use_3600_i8,
+    float *y_out
+) {
+    if (!hdr || !stream_w || !x_in || !work_x || !y_out) return KROQ_ERR_NULL;
+    const int suh_fp16 = kroq_flags_suh_is_fp16(hdr->flags);
+    const uint8_t  *suh_bits = (!suh_fp16 && suh_data) ? (const uint8_t *)suh_data : NULL;
+    const uint16_t *suh_f16  = (suh_fp16  && suh_data) ? (const uint16_t *)suh_data : NULL;
+    const int h_out_mode = ((hdr->flags & KROQ_FLAG_USE_H128_OUT) != 0u)
+        ? KROQ_HMODE_H128
+        : (((hdr->n_pad % (uint32_t)KROQ_HAD_16) == 0u) ? KROQ_HMODE_H16 : KROQ_HMODE_IDENTITY);
+    const float *eff_s_row = ((hdr->flags & KROQ_FLAG_HAS_S_ROW) != 0u) ? s_row_f32 : NULL;
+    const float  eff_g     = ((hdr->flags & KROQ_FLAG_HAS_G_SCALE) != 0u) ? g_scale : 1.0f;
+
+    return kroq_decode_linear_matvec_tc16_f32(
+        stream_w,
+        (size_t)hdr->n_pad,
+        (size_t)hdr->k_pad,
+        (int)hdr->state_bits,
+        (int)hdr->n_sixteenths,
+        x_in,
+        work_x,
+        suh_bits,
+        suh_f16,
+        h_in_mode,
+        h_out_mode,
+        svh_f16,
+        eff_s_row,
+        (size_t)hdr->n_out,
+        eff_g,
+        use_3600_i8,
+        y_out
+    );
+}

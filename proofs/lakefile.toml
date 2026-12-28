@@ -1,0 +1,24 @@
+name = "kroq_proofs"
+version = "1.0.0"
+defaultTargets = [
+  "XeTrellisV4ZeroClamp",
+  "FP32MagicBias",
+  "FracRateAndNVMe",
+  "LoRAFusion",
+  "XeFITQ_Unified_Proof",
+]
+
+[[lean_lib]]
+name = "XeTrellisV4ZeroClamp"
+
+[[lean_lib]]
+name = "FP32MagicBias"
+
+[[lean_lib]]
+name = "FracRateAndNVMe"
+
+[[lean_lib]]
+name = "LoRAFusion"
+
+[[lean_lib]]
+name = "XeFITQ_Unified_Proof"

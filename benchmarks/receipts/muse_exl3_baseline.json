@@ -94,7 +94,7 @@
    "fidelity_pct": 96.02,
    "act_mode": "a16",
    "healed": false,
-   "note": "A16 macro 40.5783 mnat / A8 41.1172 mnat; zero delta between pre and post heal (best_step=0, HF #4 15391bf556 per scoreboard)."
+   "note": "A16 macro 40.5783 mnat / A8 41.1172 mnat; zero delta between pre and post heal (best_step=0)."
   },
   "status": "MISSING_SPEED"
  },

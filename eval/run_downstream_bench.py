@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Real downstream task benchmark runner for xe-serve (BF16 vs EXL3 vs KroQ head-to-head).
+"""Real downstream task benchmark runner for OpenAI-compatible servers (BF16 vs EXL3 vs KroQ head-to-head).
 
 Zero external dependencies: Python 3 standard library only (no GPU usage, no torch).
 Datasets are pre-cached locally as canonical JSONL under ./datasets/jsonl/ by
@@ -1720,10 +1720,10 @@ def self_test() -> None:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Real downstream benchmark suite for xe-serve (MMLU/GSM8K/ARC-C/HumanEval + token efficiency).",
+        description="Real downstream benchmark suite for OpenAI-compatible LLM servers (MMLU/GSM8K/ARC-C/HumanEval + token efficiency).",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("--base-url", default="http://127.0.0.1:8000", help="xe-serve HTTP base URL.")
+    ap.add_argument("--base-url", default="http://127.0.0.1:8000", help="OpenAI-compatible server HTTP base URL.")
     ap.add_argument("--model-label", default="model", help="Label stored in output JSON (e.g. bf16, exl3_4.17, kroq_4.0).")
     ap.add_argument("--concurrency", type=int, default=16, help="Concurrent HTTP requests (match server --max-concurrent).")
     ap.add_argument(
@@ -1734,7 +1734,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--out", default=None, help="Output JSON path. Default: results/<model-label>.json")
     ap.add_argument("--compare-json", default=None, help="Baseline JSON to compare against (Wilson 95%% CI + McNemar).")
     ap.add_argument("--resume", action="store_true", help="Resume from existing --out JSON (same config fingerprint).")
-    ap.add_argument("--api-key", default=os.environ.get("XE_SERVE_API_KEY"), help="Optional bearer token for xe-serve --api-key.")
+    ap.add_argument("--api-key", default=os.environ.get("XE_SERVE_API_KEY"), help="Optional bearer token for authenticated OpenAI-compatible endpoints.")
     ap.add_argument("--serve-model-name", default=None, help="Model name sent in request body (default: auto from /v1/models).")
     ap.add_argument("--limit", type=int, default=None, help="Run only N deterministically sampled items per task (smoke test).")
     ap.add_argument("--seed", type=int, default=42, help="Seed for --limit sampling.")
@@ -1806,7 +1806,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             server_model = server_info.get("model_id") or "local"
     except Exception as exc:
         raise SystemExit(
-            f"Cannot reach xe-serve at {args.base_url}/v1/models: {exc}\n"
+            f"Cannot reach OpenAI-compatible server at {args.base_url}/v1/models: {exc}\n"
             "Start the server first (or run --self-test for CPU-only checks)."
         )
     model_name = server_model
