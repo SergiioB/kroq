@@ -635,6 +635,105 @@ int main() {
         std::printf("[PASS] KROQ_HMODE_H128 output transform parity vs kroq_ref.c (max |d|=%.3e)\n", maxd);
     }
 
+    // Tail-zeroing parity for N % 16 != 0 under H_16 (pair gate/up + triple QKV)
+    {
+        const int N = 20;          // last H_16 block has 4 live rows + 12 dead lanes
+        const int N_kv = 12;       // KV tail sits inside the second Q block
+        float g_dot[20], u_dot[20], q_dot[20], k_dot[12], v_dot[12];
+        uint64_t trng = 0xC0FFEE1234ULL;
+        for (int i = 0; i < N; i++) {
+            g_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+            u_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+            q_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+        }
+        for (int i = 0; i < N_kv; i++) {
+            k_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+            v_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+        }
+
+        auto h16_tail = [](const float* dots, int n, int n0, int zero_dead, float dead_fill, float* out16) {
+            for (int sg = 0; sg < 16; sg++) {
+                const int live = (n0 + sg < n);
+                out16[sg] = live ? dots[n0 + sg] : (zero_dead ? 0.0f : dead_fill);
+            }
+            kroq_fwht16_f32(out16);
+        };
+
+        float g_zero[16], g_dirty[16], g_ref[16];
+        float u_zero[16], u_dirty[16], u_ref[16];
+        float q_zero[16], q_dirty[16], q_ref[16];
+        float k_zero[16], k_dirty[16], k_ref[16];
+        float v_zero[16], v_dirty[16], v_ref[16];
+        // Dead SGs currently re-read row 0, so the unzeroed fill is the row-0 dot.
+        h16_tail(g_dot, N, 16, 1, 0.0f, g_zero);
+        h16_tail(g_dot, N, 16, 0, g_dot[0], g_dirty);
+        h16_tail(u_dot, N, 16, 1, 0.0f, u_zero);
+        h16_tail(u_dot, N, 16, 0, u_dot[0], u_dirty);
+        for (int i = 0; i < 16; i++) {
+            g_ref[i] = (i < 4) ? g_dot[16 + i] : 0.0f;
+            u_ref[i] = (i < 4) ? u_dot[16 + i] : 0.0f;
+        }
+        kroq_fwht16_f32(g_ref);
+        kroq_fwht16_f32(u_ref);
+
+        float max_pair = 0.0f, max_pair_dirty = 0.0f;
+        int live_pair_corrupt = 0;
+        for (int lane = 0; lane < 4; lane++) {
+            const float eg = std::fabs(g_zero[lane] - g_ref[lane]);
+            const float eu = std::fabs(u_zero[lane] - u_ref[lane]);
+            if (eg > max_pair) max_pair = eg;
+            if (eu > max_pair) max_pair = eu;
+            const float dg = std::fabs(g_dirty[lane] - g_ref[lane]);
+            const float du = std::fabs(u_dirty[lane] - u_ref[lane]);
+            if (dg > max_pair_dirty) max_pair_dirty = dg;
+            if (du > max_pair_dirty) max_pair_dirty = du;
+            if (dg > 1e-6f || du > 1e-6f) live_pair_corrupt++;
+        }
+        assert(max_pair <= 1e-6f);
+        assert(live_pair_corrupt > 0);
+        assert(max_pair_dirty > 1e-4f);
+
+        h16_tail(q_dot, N, 16, 1, 0.0f, q_zero);
+        h16_tail(q_dot, N, 16, 0, q_dot[0], q_dirty);
+        h16_tail(k_dot, N_kv, 0, 1, 0.0f, k_zero);
+        h16_tail(k_dot, N_kv, 0, 0, k_dot[0], k_dirty);
+        h16_tail(v_dot, N_kv, 0, 1, 0.0f, v_zero);
+        h16_tail(v_dot, N_kv, 0, 0, v_dot[0], v_dirty);
+        for (int i = 0; i < 16; i++) {
+            q_ref[i] = (i < 4) ? q_dot[16 + i] : 0.0f;
+            k_ref[i] = (i < N_kv) ? k_dot[i] : 0.0f;
+            v_ref[i] = (i < N_kv) ? v_dot[i] : 0.0f;
+        }
+        kroq_fwht16_f32(q_ref);
+        kroq_fwht16_f32(k_ref);
+        kroq_fwht16_f32(v_ref);
+        float max_qkv = 0.0f, max_qkv_dirty = 0.0f;
+        int live_qkv_corrupt = 0;
+        for (int lane = 0; lane < 4; lane++) {
+            const float eq = std::fabs(q_zero[lane] - q_ref[lane]);
+            if (eq > max_qkv) max_qkv = eq;
+            const float dq = std::fabs(q_dirty[lane] - q_ref[lane]);
+            if (dq > max_qkv_dirty) max_qkv_dirty = dq;
+            if (dq > 1e-6f) live_qkv_corrupt++;
+        }
+        for (int lane = 0; lane < N_kv; lane++) {
+            const float ek = std::fabs(k_zero[lane] - k_ref[lane]);
+            const float ev = std::fabs(v_zero[lane] - v_ref[lane]);
+            if (ek > max_qkv) max_qkv = ek;
+            if (ev > max_qkv) max_qkv = ev;
+            const float dk = std::fabs(k_dirty[lane] - k_ref[lane]);
+            const float dv = std::fabs(v_dirty[lane] - v_ref[lane]);
+            if (dk > max_qkv_dirty) max_qkv_dirty = dk;
+            if (dv > max_qkv_dirty) max_qkv_dirty = dv;
+            if (dk > 1e-6f || dv > 1e-6f) live_qkv_corrupt++;
+        }
+        assert(max_qkv <= 1e-6f);
+        assert(live_qkv_corrupt > 0);
+        assert(max_qkv_dirty > 1e-4f);
+        std::printf("[PASS] H_16 tail-zeroing parity for N%%16!=0 (pair max |d|=%.3e, qkv max |d|=%.3e; unzeroed live corrupt)\n",
+                    max_pair, max_qkv);
+    }
+
     // Alignment-safe uint32 reconstruct + bounded vector tails
     {
         alignas(4) uint16_t aligned_words[4] = {0x1122u, 0x3344u, 0x5566u, 0x7788u};
@@ -714,6 +813,17 @@ int main() {
         assert(pool.find("cudaStream_t stream") != std::string::npos);
         assert(pool.find("KROQ_CUDA_CHECK") != std::string::npos);
         assert(pool.find("static CudaScratchPool g_pool;") == std::string::npos);
+        assert(pool.find("cudaEvent_t  last_event") != std::string::npos);
+        assert(pool.find("cudaStreamWaitEvent(stream, last_event, 0)") != std::string::npos);
+        assert(pool.find("cudaEventRecord(last_event, stream)") != std::string::npos);
+        assert(pool.find("cudaEventSynchronize(last_event)") != std::string::npos);
+        assert(pool.find("static int s_attr_1024_i") == std::string::npos);
+        assert(pool.find("attr_1024_i") != std::string::npos);
+        assert(pool.find("attr_1024_l") != std::string::npos);
+        assert(dec.find("live_row ? g_dot : 0.0f") != std::string::npos);
+        assert(dec.find("live_row ? q_dot : 0.0f") != std::string::npos);
+        assert(dec.find("live_kv ? k_dot : 0.0f") != std::string::npos);
+        assert(dec.find("live_kv ? v_dot : 0.0f") != std::string::npos);
         assert(pre.find("(ldc & 7) == 0") != std::string::npos);
         assert(pre.find("(colx0 & 7) == 0") != std::string::npos);
         assert(pre.find("(ldc & 3) == 0") == std::string::npos);

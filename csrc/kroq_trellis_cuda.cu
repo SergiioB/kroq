@@ -1576,35 +1576,91 @@ struct CudaScratchPool {
     int       initialized = 0;
     int       device_id = -1;
     float*    h_cubic02_b16 = nullptr;
+    cudaEvent_t  last_event = nullptr;
+    cudaStream_t last_stream = nullptr;
+    int       has_last_stream = 0;
+    int       has_recorded = 0;
+    int       attr_1024_i = 0;
+    int       attr_1024_l = 0;
+
+    cudaError_t wait_prior_stream(cudaStream_t stream) {
+        if (last_event == nullptr || !has_recorded) return cudaSuccess;
+        if (has_last_stream && last_stream == stream) return cudaSuccess;
+        // Cross-stream reuse of d_dp/d_bp/d_ds/d_lut (and host-visible ds cache).
+        has_last_ds = 0;
+        KROQ_CUDA_CHECK(cudaStreamWaitEvent(stream, last_event, 0));
+        return cudaSuccess;
+    }
+
+    cudaError_t record_stream(cudaStream_t stream) {
+        if (last_event == nullptr) return cudaErrorInvalidResourceHandle;
+        KROQ_CUDA_CHECK(cudaEventRecord(last_event, stream));
+        last_stream = stream;
+        has_last_stream = 1;
+        has_recorded = 1;
+        return cudaSuccess;
+    }
+
+    cudaError_t sync_last_event() {
+        if (last_event == nullptr || !has_recorded) return cudaSuccess;
+        KROQ_CUDA_CHECK(cudaEventSynchronize(last_event));
+        return cudaSuccess;
+    }
 
     cudaError_t init_once(int dev, cudaStream_t stream) {
         if (initialized) return cudaSuccess;
         device_id = dev;
         cudaDeviceProp prop;
-        KROQ_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+        cudaError_t err = cudaGetDeviceProperties(&prop, dev);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "kroq_trellis_cuda: cudaGetDeviceProperties failed: %s\n",
+                    cudaGetErrorString(err));
+            return err;
+        }
         num_sms = prop.multiProcessorCount;
-        KROQ_CUDA_CHECK(cudaMalloc(&d_ds, KROQ_TILE_LEN * sizeof(int)));
+        float* tmp = nullptr;
+        auto fail_init = [&](cudaError_t e, const char* what) -> cudaError_t {
+            fprintf(stderr, "kroq_trellis_cuda: %s failed: %s\n", what, cudaGetErrorString(e));
+            if (tmp != nullptr) {
+                cudaStreamSynchronize(stream);
+                cudaFree(tmp);
+                tmp = nullptr;
+            }
+            release();
+            return e;
+        };
+        err = cudaMalloc(&d_ds, KROQ_TILE_LEN * sizeof(int));
+        if (err != cudaSuccess) return fail_init(err, "cudaMalloc(d_ds)");
         h_cubic02_b16 = (float*)malloc((1u << 16) * sizeof(float));
         if (h_cubic02_b16 == nullptr) {
             fprintf(stderr, "kroq_trellis_cuda: host LUT malloc failed\n");
+            release();
             return cudaErrorMemoryAllocation;
         }
-        float* tmp = nullptr;
-        KROQ_CUDA_CHECK(cudaMalloc(&tmp, (1u << 16) * sizeof(float)));
+        err = cudaMalloc(&tmp, (1u << 16) * sizeof(float));
+        if (err != cudaSuccess) return fail_init(err, "cudaMalloc(tmp)");
         eval_cubic02_lut_kernel<<<(1u << 16) / 256, 256, 0, stream>>>(16, 0, tmp);
-        KROQ_CUDA_CHECK(cudaGetLastError());
-        KROQ_CUDA_CHECK(cudaMemcpyAsync(h_cubic02_b16, tmp, (1u << 16) * sizeof(float),
-                                        cudaMemcpyDeviceToHost, stream));
-        KROQ_CUDA_CHECK(cudaStreamSynchronize(stream));
-        KROQ_CUDA_CHECK(cudaFree(tmp));
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return fail_init(err, "eval_cubic02_lut_kernel");
+        err = cudaMemcpyAsync(h_cubic02_b16, tmp, (1u << 16) * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream);
+        if (err != cudaSuccess) return fail_init(err, "cudaMemcpyAsync(h_cubic02_b16)");
+        err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) return fail_init(err, "cudaStreamSynchronize(init)");
+        err = cudaFree(tmp);
+        tmp = nullptr;
+        if (err != cudaSuccess) return fail_init(err, "cudaFree(tmp)");
+        err = cudaEventCreateWithFlags(&last_event, cudaEventDisableTiming);
+        if (err != cudaSuccess) return fail_init(err, "cudaEventCreateWithFlags(last_event)");
         initialized = 1;
         return cudaSuccess;
     }
 
     template <typename T>
-    static cudaError_t ensure(T** ptr, size_t* cap, size_t need_bytes) {
+    cudaError_t ensure(T** ptr, size_t* cap, size_t need_bytes) {
         if (*cap >= need_bytes && *ptr != nullptr) return cudaSuccess;
         if (*ptr != nullptr) {
+            KROQ_CUDA_CHECK(sync_last_event());
             KROQ_CUDA_CHECK(cudaFree(*ptr));
             *ptr = nullptr;
             *cap = 0;
@@ -1624,6 +1680,18 @@ struct CudaScratchPool {
     cudaError_t release() {
         cudaError_t e = cudaSuccess;
         cudaError_t t;
+        if (last_event != nullptr) {
+            if (has_recorded) {
+                t = cudaEventSynchronize(last_event);
+                if (t != cudaSuccess) e = t;
+            }
+            t = cudaEventDestroy(last_event);
+            last_event = nullptr;
+            if (t != cudaSuccess) e = t;
+        }
+        has_recorded = 0;
+        has_last_stream = 0;
+        last_stream = nullptr;
 #define KROQ_FREE_DEV(p) do { if ((p) != nullptr) { t = cudaFree(p); (p) = nullptr; if (t != cudaSuccess) e = t; } } while (0)
         KROQ_FREE_DEV(d_dp);
         KROQ_FREE_DEV(d_bp);
@@ -1638,6 +1706,8 @@ struct CudaScratchPool {
         h_cubic02_b16 = nullptr;
         cap_dp = cap_bp = cap_targets = cap_out_q = cap_out_st = cap_out_pk = cap_lut = 0;
         has_last_ds = 0;
+        attr_1024_i = 0;
+        attr_1024_l = 0;
         initialized = 0;
         return e;
     }
@@ -1695,6 +1765,7 @@ static cudaError_t launch_viterbi_core(
     int       force_inline_cubic02
 ) {
     KROQ_CUDA_CHECK(pool->init_once(dev, stream));
+    KROQ_CUDA_CHECK(pool->wait_prior_stream(stream));
     if (L != KROQ_TILE_LEN || T <= 0) return cudaSuccess;
 
     int eff_mode = resolve_mode_override(mode);
@@ -1772,12 +1843,11 @@ static cudaError_t launch_viterbi_core(
         uint16_t* d_bp_u16 = reinterpret_cast<uint16_t*>(pool->d_bp);
         if (eff_mode == 5) {
             const size_t smem = kroq_beam_smem_bytes(1024);
-            static int s_attr_1024_i = 0, s_attr_1024_l = 0;
             if (use_inline) {
-                if (!s_attr_1024_i) { KROQ_CUDA_CHECK(cudaFuncSetAttribute(kroq_beam_circ_encode_kernel<1024, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); s_attr_1024_i = 1; }
+                if (!pool->attr_1024_i) { KROQ_CUDA_CHECK(cudaFuncSetAttribute(kroq_beam_circ_encode_kernel<1024, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); pool->attr_1024_i = 1; }
                 kroq_beam_circ_encode_kernel<1024, 1><<<n_slots, threads, smem, stream>>>(d_targets, nullptr, pool->d_ds, T, 0, total_words, d_bp_u16, d_out_q, d_out_st, d_out_pk);
             } else {
-                if (!s_attr_1024_l) { KROQ_CUDA_CHECK(cudaFuncSetAttribute(kroq_beam_circ_encode_kernel<1024, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); s_attr_1024_l = 1; }
+                if (!pool->attr_1024_l) { KROQ_CUDA_CHECK(cudaFuncSetAttribute(kroq_beam_circ_encode_kernel<1024, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); pool->attr_1024_l = 1; }
                 kroq_beam_circ_encode_kernel<1024, 0><<<n_slots, threads, smem, stream>>>(d_targets, d_lut_ptr, pool->d_ds, T, 0, total_words, d_bp_u16, d_out_q, d_out_st, d_out_pk);
             }
         } else if (eff_mode == 6) {
@@ -1864,6 +1934,7 @@ static cudaError_t launch_viterbi_core(
         }
     }
     KROQ_CUDA_CHECK(cudaGetLastError());
+    KROQ_CUDA_CHECK(pool->record_stream(stream));
     return cudaSuccess;
 }
 
@@ -1888,12 +1959,35 @@ void eval_cubic02_lut_cuda(int state_bits, int lut_mode, float* out_host) {
 void eval_cubic02_lut_cuda_stream(int state_bits, int lut_mode, float* out_host, cudaStream_t stream) {
     const uint32_t n = 1u << state_bits;
     float* d_out = nullptr;
-    KROQ_CUDA_CHECK_VOID(cudaMalloc(&d_out, (size_t)n * sizeof(float)));
+    cudaError_t err = cudaMalloc(&d_out, (size_t)n * sizeof(float));
+    if (err != cudaSuccess) {
+        fprintf(stderr, "kroq_trellis_cuda: cudaMalloc(d_out) failed: %s\n", cudaGetErrorString(err));
+        return;
+    }
     eval_cubic02_lut_kernel<<<n / 256, 256, 0, stream>>>(state_bits, lut_mode, d_out);
-    KROQ_CUDA_CHECK_VOID(cudaGetLastError());
-    KROQ_CUDA_CHECK_VOID(cudaMemcpyAsync(out_host, d_out, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    KROQ_CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
-    KROQ_CUDA_CHECK_VOID(cudaFree(d_out));
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "kroq_trellis_cuda: eval_cubic02_lut_kernel failed: %s\n", cudaGetErrorString(err));
+        cudaStreamSynchronize(stream);
+        cudaFree(d_out);
+        return;
+    }
+    err = cudaMemcpyAsync(out_host, d_out, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "kroq_trellis_cuda: cudaMemcpyAsync(out_host) failed: %s\n", cudaGetErrorString(err));
+        cudaStreamSynchronize(stream);
+        cudaFree(d_out);
+        return;
+    }
+    err = cudaStreamSynchronize(stream);
+    cudaError_t free_err = cudaFree(d_out);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "kroq_trellis_cuda: cudaStreamSynchronize failed: %s\n", cudaGetErrorString(err));
+        return;
+    }
+    if (free_err != cudaSuccess) {
+        fprintf(stderr, "kroq_trellis_cuda: cudaFree(d_out) failed: %s\n", cudaGetErrorString(free_err));
+    }
 }
 
 cudaError_t kroq_cuda_free_pool(int dev) {
@@ -1946,6 +2040,7 @@ void quantize_v4_wava_states_batch_stream(
     std::unique_lock<std::mutex> lock;
     KROQ_CUDA_CHECK_VOID(kroq_lock_current_pool(&pool, &dev, &lock));
     KROQ_CUDA_CHECK_VOID(pool->init_once(dev, stream));
+    KROQ_CUDA_CHECK_VOID(pool->wait_prior_stream(stream));
 
     const size_t flt_bytes = (size_t)T * (size_t)L * sizeof(float);
     const size_t st_bytes  = (size_t)T * (size_t)L * sizeof(uint32_t);
@@ -1969,6 +2064,7 @@ void quantize_v4_wava_states_batch_stream(
     if (out_states != nullptr) {
         KROQ_CUDA_CHECK_VOID(cudaMemcpyAsync(out_states, pool->d_out_st, st_bytes, cudaMemcpyDeviceToHost, stream));
     }
+    KROQ_CUDA_CHECK_VOID(pool->record_stream(stream));
     KROQ_CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
 }
 
@@ -2007,6 +2103,7 @@ void quantize_v4_wava_states_batch_dev_pack_stream(
     std::unique_lock<std::mutex> lock;
     KROQ_CUDA_CHECK_VOID(kroq_lock_current_pool(&pool, &dev, &lock));
     KROQ_CUDA_CHECK_VOID(pool->init_once(dev, stream));
+    KROQ_CUDA_CHECK_VOID(pool->wait_prior_stream(stream));
     const size_t pk_bytes = (size_t)T * (size_t)total_words * sizeof(uint16_t);
     uint16_t* d_pk = nullptr;
     if (packed_host != nullptr) {
@@ -2020,10 +2117,9 @@ void quantize_v4_wava_states_batch_dev_pack_stream(
     ));
     if (packed_host != nullptr) {
         KROQ_CUDA_CHECK_VOID(cudaMemcpyAsync(packed_host, d_pk, pk_bytes, cudaMemcpyDeviceToHost, stream));
-        KROQ_CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
-    } else {
-        KROQ_CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
     }
+    KROQ_CUDA_CHECK_VOID(pool->record_stream(stream));
+    KROQ_CUDA_CHECK_VOID(cudaStreamSynchronize(stream));
 }
 
 // Fast C/OpenMP arbitrary-Bresenham circular MSB-first bit-packer

@@ -863,7 +863,7 @@ __kernel void kroq_pair_dec_gateup_silu(
     const float g_dot = sub_group_reduce_add(g_acc0) + sub_group_reduce_add(g_acc1);
     const float u_dot = sub_group_reduce_add(u_acc0) + sub_group_reduce_add(u_acc1);
     if (apply_out_h16) {
-        if (lane == 0) { slm_g[sg] = g_dot; slm_u[sg] = u_dot; }
+        if (lane == 0) { slm_g[sg] = live_row ? g_dot : 0.0f; slm_u[sg] = live_row ? u_dot : 0.0f; }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
             const float gv = v4_fwht16_lane(slm_g[lane], lane) * V4_INV_SQRT16 * ((n0 + lane < N) ? (float)Svh_g[n0 + lane] : 0.0f);
@@ -988,8 +988,8 @@ __kernel void kroq_triple_dec_qkv(
     const float v_dot = do_kv ? (sub_group_reduce_add(v_acc0) + sub_group_reduce_add(v_acc1)) : 0.0f;
     if (apply_out_h16) {
         if (lane == 0) {
-            slm_q[sg] = q_dot;
-            if (do_kv) { slm_k[sg] = k_dot; slm_v[sg] = v_dot; }
+            slm_q[sg] = live_row ? q_dot : 0.0f;
+            if (do_kv) { slm_k[sg] = live_kv ? k_dot : 0.0f; slm_v[sg] = live_kv ? v_dot : 0.0f; }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
