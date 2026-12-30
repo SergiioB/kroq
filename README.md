@@ -86,9 +86,9 @@ All figures below come verbatim from JSON receipts in [`benchmarks/receipts/`](b
 
 ### 1. `LFM3-1.7B` — 6-Domain `sealed6` Pareto, Speed & Complete 4/4 Downstream Parity
 
-- **Matched linear-body Pareto (`24/24` domain wins vs `EXL3-KFC`):** Across all four matched linear rates (`4.0`, `3.0`, `2.5`, `2.0 bpw` × 6 domains, `49,104` scored tokens, exact FP64 forward KL), KroQ-v1 beats `EXL3-KFC` in every domain (`-21.3%` at `4.0`, `-17.8%` at `3.0`, `-25.2%` at `2.5`, `-24.6%` at `2.0`).
+- **Matched linear-body Pareto (`24/24` domain wins vs `EXL3-mul1 (KF-calib)`):** Across all four matched linear rates (`4.0`, `3.0`, `2.5`, `2.0 bpw` × 6 domains, `49,104` scored tokens, exact FP64 forward KL), KroQ-v1 beats `EXL3-mul1 (KF-calib)` in every domain (`-21.3%` at `4.0`, `-17.8%` at `3.0`, `-25.2%` at `2.5`, `-24.6%` at `2.0`).
 - **Dual Forward-KL heal (`+0 B`):** Cuts `sealed6` macro KL from `171.44 → 155.90 mnat` (`-9.1%`) at `2.5 bpw` and `353.33 → 295.19 mnat` (`-16.5%`) at `2.0 bpw` with zero bytes added.
-- **Iso-total-bytes `KRZ1` Zipf-MCKP win:** Compressing the `524.3 MB` tied BF16 embedding and reinvesting those bytes into the linear body lets **`KroQ-v1 2.0 bpw + Zipf-MCKP`** (`0.8308 GiB` total, `4.145` linear `eff_bpw`) achieve **`20.68 mnat`** — **`-94.7%`** lower KL than `EXL3-KFC 2.0` (`391.30 mnat` at `0.8322* GiB`), and **`-22.7%`** lower KL than `EXL3-KFC 4.0` (`26.75 mnat` at `1.1742* GiB`, `29.2%` larger).
+- **Iso-total-bytes `KRZ1` Zipf-MCKP win:** Compressing the `524.3 MB` tied BF16 embedding and reinvesting those bytes into the linear body lets **`KroQ-v1 2.0 bpw + Zipf-MCKP`** (`0.8308 GiB` total, `4.145` linear `eff_bpw`) achieve **`20.68 mnat`** — **`-94.7%`** lower KL than `EXL3-mul1 (KF-calib) 2.0` (`391.30 mnat` at `0.8322* GiB`), and **`-22.7%`** lower KL than `EXL3-mul1 (KF-calib) 4.0` (`26.75 mnat` at `1.1742* GiB`, `29.2%` larger).
 
 | `LFM3-1.7B` Checkpoint | Total Size | Linear `eff_bpw` | `sealed6` KL (`mnat`) | `1× B70` `tg512` (tok/s) | MMLU (`1,000`) | ARC-C (`500`) | GSM8K (`300`) | HumanEval (`164`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

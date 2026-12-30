@@ -5,7 +5,7 @@ All measured results in this file are backed by JSON receipts in [`receipts/`](r
 ## Label Conventions & Harness Definitions
 
 - **Linear `eff_bpw` vs total `eff_bpw`:** `linear eff_bpw` counts only non-embedding linear layer bytes divided by non-embedding linear parameters; `total eff_bpw` counts all file bytes divided by total model parameters. On `LFM3-1.7B`, the tied BF16 embedding (`524.3 MB`) is large relative to the linear body, so `2.0 bpw` linear with a BF16 embedding is `4.14` total bpw (`0.8333 GiB`). Compressing the tied embedding with `KRZ1` Zipf-MCKP frees ~`375 MB` and reinvests it into the linear body: `KroQ-v1 2.0 bpw + Zipf-MCKP` achieves **`4.14509` linear `eff_bpw`** in **`892,022,522 B` (`0.8308 GiB`, `4.128` total bpw)** — strictly smaller on disk than plain `2.0 bpw`.
-- **`EXL3-KFC` baseline definition:** The `LFM3-1.7B` `sealed6` peer labeled `EXL3-KFC` is the ExLlamaV3 `mul1` trellis quantizer calibrated on the same Kronecker-Fisher calibration corpus and evaluated through the identical `sealed6` FP64 forward-KL harness (49,104 scored tokens across 6 domains: `wiki`, `code`, `math_stem`, `structured_json`, `multilingual`, `chat_instruct`, batch size 1, exact full-vocabulary FP64 accumulation).
+- **`EXL3-mul1 (KF-calib)` baseline definition:** The `LFM3-1.7B` `sealed6` peer labeled `EXL3-mul1 (KF-calib)` is our own ExLlamaV3 `mul1` trellis ablation baseline calibrated and healed on the same Kronecker-Fisher calibration corpus (distinct from `@spiritbuun`'s closed-source `EXL3-KFC` quantizer) and evaluated through the identical `sealed6` FP64 forward-KL harness (49,104 scored tokens across 6 domains: `wiki`, `code`, `math_stem`, `structured_json`, `multilingual`, `chat_instruct`, batch size 1, exact full-vocabulary FP64 accumulation).
 - **Speed protocol (`1×` / `2×` Intel Arc Pro B70, `bmg_g31`, 32 GB, 608 GB/s nominal):** Real model-card sampling (`T = 1.0`, `P = 0.95`, `K = 20`, median of `n = 3` after 1 warmup, KV `bf16`, `max_seq = 8192`). Greedy `T = 0` is used strictly for determinism / WHOLE-sequence parity checks, never for headline throughput.
 - **Harness separation:** `Qwen4-35B-A3B` quality is 6-domain PPL over `2,048` tokens/domain (`12,282` scored tokens) paired against `EXL3 4.17 fp16`, **not** `sealed6` 49,104-token FP64 KL. Do not compare absolute values across different harnesses (`sealed6`, `pareto_v2`, Qwen4 6-domain PPL).
 
@@ -25,24 +25,24 @@ Source: [`receipts/lfm3_sealed6_pareto.json`](receipts/lfm3_sealed6_pareto.json)
 | **KroQ-v1 2.0 bpw** | `894,745,092` | `0.8333` | `2.01643` | `4.140` | `353.3305` | **`295.1854`** (`-16.5%`) |
 | **KroQ-v1 2.0 bpw + Zipf-MCKP** | `892,022,522` | `0.8308` | `4.14509` | `4.128` | `20.6798` | **`20.6798`** |
 
-### 1.2 Head-to-Head vs `EXL3-KFC` & `FITQ 2.0` (`sealed6` A16)
+### 1.2 Head-to-Head vs `EXL3-mul1 (KF-calib)` & `FITQ 2.0` (`sealed6` A16)
 
 | Tier | Method | Linear `eff_bpw` | Size (`GiB`) | Macro KL (`mnat`) | Med KL (`mnat`) | Fidelity (`%`) | Top-1 (`%`) | ΔPPL (`%`) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **4.0** | **KroQ-v1** | `4.01987` | `1.1753` (exact) | **`21.0410`** | *n/l* | *n/l* | *n/l* | *n/l* |
-| 4.0 | `EXL3-KFC` | `4.01813` | `1.1742*` | `26.7464` | `11.201` | `97.36` | `92.96` | `+1.56` |
+| 4.0 | `EXL3-mul1 (KF-calib)` | `4.01813` | `1.1742*` | `26.7464` | `11.201` | `97.36` | `92.96` | `+1.56` |
 | 4.0 | `FITQ 2.0` | `4.01298` | `1.1733*` | `37.5955` | `16.049` | `96.31` | `91.72` | `+2.15` |
 | 4.0 | `XeFITQ-v3.3b` | `4.01262` | `1.1732*` | `23.2207` | `9.948` | `97.70` | `93.47` | `+1.28` |
 | 4.0 | `XeFITQ-v3.2` | `4.01264` | `1.1732*` | `24.4340` | `10.646` | `97.59` | `93.28` | `+1.26` |
 | **3.0** | **KroQ-v1** | `3.01815` | `1.0043` (exact) | **`82.0261`** | *n/l* | *n/l* | *n/l* | *n/l* |
-| 3.0 | `EXL3-KFC` | `3.01641` | `1.0032*` | `99.8009` | `43.176` | `90.50` | `86.91` | `+5.58` |
+| 3.0 | `EXL3-mul1 (KF-calib)` | `3.01641` | `1.0032*` | `99.8009` | `43.176` | `90.50` | `86.91` | `+5.58` |
 | 3.0 | `FITQ 2.0` | `3.01298` | `1.0026*` | `122.5997` | `55.254` | `88.46` | `85.42` | `+7.31` |
 | 3.0 | `XeFITQ-v3.3b` | `3.01277` | `1.0026*` | `85.5741` | `37.615` | `91.80` | `87.79` | `+4.33` |
 | **2.5** | **KroQ-v1** | `2.51729` | `0.9188` (exact) | **`155.9037`** | *n/l* | *n/l* | *n/l* | *n/l* |
-| 2.5 | `EXL3-KFC` | `2.51555` | `0.9177*` | `208.4080` | `93.188` | `81.19` | `81.80` | `+14.37` |
+| 2.5 | `EXL3-mul1 (KF-calib)` | `2.51555` | `0.9177*` | `208.4080` | `93.188` | `81.19` | `81.80` | `+14.37` |
 | 2.5 | `FITQ 2.0` | `2.51298` | `0.9172*` | `240.7182` | `110.283` | `78.61` | `80.29` | `+17.03` |
 | **2.0** | **KroQ-v1** | `2.01643` | `0.8333` (exact) | **`295.1854`** | *n/l* | *n/l* | *n/l* | *n/l* |
-| 2.0 | `EXL3-KFC` | `2.01469` | `0.8322*` | `391.2985` | `187.850` | `67.62` | `75.26` | `+31.92` |
+| 2.0 | `EXL3-mul1 (KF-calib)` | `2.01469` | `0.8322*` | `391.2985` | `187.850` | `67.62` | `75.26` | `+31.92` |
 | 2.0 | `FITQ 2.0` | `2.01298` | `0.8319*` | `479.5576` | `240.287` | `61.91` | `72.64` | `+43.47` |
 | 2.0 | `XeFITQ-v3.3b` | `2.01299` | `0.8319*` | `396.3320` | `193.355` | `67.28` | `74.80` | `+33.02` |
 | **Iso-bytes (2.0 + Zipf)** | **KroQ-v1 + Zipf** | `4.14509` | `0.8308` (exact) | **`20.6798`** | *n/l* | *n/l* | *n/l* | *n/l* |
@@ -51,8 +51,8 @@ Source: [`receipts/lfm3_sealed6_pareto.json`](receipts/lfm3_sealed6_pareto.json)
 - `*n/l*` ("not logged"): the KroQ-v1 `sealed6` evaluator logged exact FP64 macro KL and all six per-domain KLs; secondary summary stats (`med_kl`, `fidelity`, `top1`, `ΔPPL`) were not emitted in that run and are tracked in `pending_cells.json`.
 
 **Clean Pareto summary:**
-- **Matched linear body (`24/24` domain wins vs `EXL3-KFC`):** Across all four matched linear-rate tiers (`4.0`, `3.0`, `2.5`, `2.0` bpw × 6 domains), KroQ-v1 beats `EXL3-KFC` in every single domain, cutting macro KL by **`-21.3%`** (`4.0`), **`-17.8%`** (`3.0`), **`-25.2%`** (`2.5`), and **`-24.6%`** (`2.0`).
-- **Iso-total-bytes with `KRZ1` Zipf-MCKP:** At `0.8308 GiB` total (strictly smaller than `EXL3-KFC 2.0` at `0.8322* GiB`), `KroQ-v1 2.0 bpw + Zipf-MCKP` achieves **`20.6798 mnat`** — a **`-94.7%`** macro KL reduction vs `EXL3-KFC 2.0` (`391.2985 mnat`), and **`-22.7%`** lower KL than `EXL3-KFC 4.0` (`26.7464 mnat`) despite being **`29.2%` smaller** on disk (`0.8308` vs `1.1742* GiB`).
+- **Matched linear body (`24/24` domain wins vs `EXL3-mul1 (KF-calib)`):** Across all four matched linear-rate tiers (`4.0`, `3.0`, `2.5`, `2.0` bpw × 6 domains), KroQ-v1 beats `EXL3-mul1 (KF-calib)` in every single domain, cutting macro KL by **`-21.3%`** (`4.0`), **`-17.8%`** (`3.0`), **`-25.2%`** (`2.5`), and **`-24.6%`** (`2.0`).
+- **Iso-total-bytes with `KRZ1` Zipf-MCKP:** At `0.8308 GiB` total (strictly smaller than `EXL3-mul1 (KF-calib) 2.0` at `0.8322* GiB`), `KroQ-v1 2.0 bpw + Zipf-MCKP` achieves **`20.6798 mnat`** — a **`-94.7%`** macro KL reduction vs `EXL3-mul1 (KF-calib) 2.0` (`391.2985 mnat`), and **`-22.7%`** lower KL than `EXL3-mul1 (KF-calib) 4.0` (`26.7464 mnat`) despite being **`29.2%` smaller** on disk (`0.8308` vs `1.1742* GiB`).
 
 ### 1.3 Per-Domain `sealed6` KL (`mnat`, lower is better)
 
@@ -61,21 +61,21 @@ Source: [`receipts/lfm3_sealed6_pareto.json`](receipts/lfm3_sealed6_pareto.json)
 | Tier | Method | `wiki` | `code` | `math_stem` | `structured_json` | `multilingual` | `chat_instruct` |
 |---|---|---:|---:|---:|---:|---:|---:|
 | 4.0 | **KroQ-v1** | **`27.9888`** | **`16.8007`** | **`14.2790`** | **`16.0695`** | **`33.9714`** | **`17.1366`** |
-| 4.0 | `EXL3-KFC` | `31.0568` | `23.6363` | `16.5966` | `21.1783` | `47.8397` | `20.1706` |
+| 4.0 | `EXL3-mul1 (KF-calib)` | `31.0568` | `23.6363` | `16.5966` | `21.1783` | `47.8397` | `20.1706` |
 | 3.0 | **KroQ-v1** | **`104.5201`** | **`67.3635`** | **`53.2873`** | **`62.6068`** | **`134.8079`** | **`69.5712`** |
-| 3.0 | `EXL3-KFC` | `115.7900` | `87.5534` | `59.5792` | `73.1935` | `181.1252` | `81.5643` |
+| 3.0 | `EXL3-mul1 (KF-calib)` | `115.7900` | `87.5534` | `59.5792` | `73.1935` | `181.1252` | `81.5643` |
 | 2.5 | **KroQ-v1** | **`189.0684`** | **`126.2117`** | **`105.0387`** | **`123.5651`** | **`259.6687`** | **`131.8696`** |
-| 2.5 | `EXL3-KFC` | `231.5591` | `175.0219` | `130.5404` | `154.8463` | `379.3500` | `179.1302` |
+| 2.5 | `EXL3-mul1 (KF-calib)` | `231.5591` | `175.0219` | `130.5404` | `154.8463` | `379.3500` | `179.1302` |
 | 2.0 | **KroQ-v1** | **`345.7748`** | **`238.0258`** | **`195.7802`** | **`235.8514`** | **`492.2687`** | **`263.4116`** |
-| 2.0 | `EXL3-KFC` | `416.8386` | `331.5856` | `252.8268` | `289.2436` | `713.3305` | `343.9658` |
+| 2.0 | `EXL3-mul1 (KF-calib)` | `416.8386` | `331.5856` | `252.8268` | `289.2436` | `713.3305` | `343.9658` |
 
 #### Iso-Total-Bytes Comparison (`~0.83 GiB` total) & Higher-Footprint Reference (`1.17 GiB`)
 
 | Method (Total Disk Size) | `wiki` | `code` | `math_stem` | `structured_json` | `multilingual` | `chat_instruct` |
 |---|---:|---:|---:|---:|---:|---:|
 | **KroQ-v1 2.0 + Zipf** (`0.8308 GiB`, linear `4.145 bpw`) | **`25.8780`** | **`17.1372`** | **`12.9236`** | **`15.8590`** | **`35.4040`** | **`16.8767`** |
-| `EXL3-KFC 2.0` (`0.8322* GiB`, iso-bytes peer) | `416.8386` | `331.5856` | `252.8268` | `289.2436` | `713.3305` | `343.9658` |
-| `EXL3-KFC 4.0` (`1.1742* GiB`, `+41%` larger ref) | `31.0568` | `23.6363` | `16.5966` | `21.1783` | `47.8397` | `20.1706` |
+| `EXL3-mul1 (KF-calib) 2.0` (`0.8322* GiB`, iso-bytes peer) | `416.8386` | `331.5856` | `252.8268` | `289.2436` | `713.3305` | `343.9658` |
+| `EXL3-mul1 (KF-calib) 4.0` (`1.1742* GiB`, `+41%` larger ref) | `31.0568` | `23.6363` | `16.5966` | `21.1783` | `47.8397` | `20.1706` |
 
 ### 1.4 Separated 3-Domain `pareto_v2` Harness (NOT comparable to `sealed6`)
 

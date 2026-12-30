@@ -405,9 +405,9 @@
   },
   {
    "model": "LFM3-1.7B",
-   "format": "EXL3-KFC",
+   "format": "EXL3-mul1 (KF-calib)",
    "tier": "4.0 bpw",
-   "checkpoint_name": "LFM3-1.7B-EXL3-KFC-4.0bpw (sealed6 layer-ckpt only; not exported)",
+   "checkpoint_name": "LFM3-1.7B-EXL3-mul1-KF-calib-4.0bpw (sealed6 layer-ckpt only; not exported)",
    "eff_bpw": 4.01813,
    "eff_bpw_basis": "linear_excl_bf16_embed (sealed6 eff_bpw)",
    "total_eff_bpw": 5.834,
@@ -429,13 +429,13 @@
    "delta_ppl_pct": 1.56,
    "evidence_tier": "estimated_unexported",
    "status": "MISSING_SPEED",
-   "notes": "EXL3-KFC peer baseline (full calib/heal credit on same splits). Stock EXL3-mul1 has NOT been measured on LFM3-1.7B."
+   "notes": "In-house ExLlamaV3 mul1 trellis ablation baseline with our Kronecker-Fisher calibration + healing on the same splits (distinct from @spiritbuun's closed-source EXL3-KFC). Stock EXL3-mul1 has NOT been measured on LFM3-1.7B."
   },
   {
    "model": "LFM3-1.7B",
-   "format": "EXL3-KFC",
+   "format": "EXL3-mul1 (KF-calib)",
    "tier": "3.0 bpw",
-   "checkpoint_name": "LFM3-1.7B-EXL3-KFC-3.0bpw (sealed6 layer-ckpt only; not exported)",
+   "checkpoint_name": "LFM3-1.7B-EXL3-mul1-KF-calib-3.0bpw (sealed6 layer-ckpt only; not exported)",
    "eff_bpw": 3.01641,
    "eff_bpw_basis": "linear_excl_bf16_embed (sealed6 eff_bpw)",
    "total_eff_bpw": 4.985,
@@ -457,13 +457,13 @@
    "delta_ppl_pct": 5.58,
    "evidence_tier": "estimated_unexported",
    "status": "MISSING_SPEED",
-   "notes": "EXL3-KFC peer baseline (full calib/heal credit on same splits). Stock EXL3-mul1 has NOT been measured on LFM3-1.7B."
+   "notes": "In-house ExLlamaV3 mul1 trellis ablation baseline with our Kronecker-Fisher calibration + healing on the same splits (distinct from @spiritbuun's closed-source EXL3-KFC). Stock EXL3-mul1 has NOT been measured on LFM3-1.7B."
   },
   {
    "model": "LFM3-1.7B",
-   "format": "EXL3-KFC",
+   "format": "EXL3-mul1 (KF-calib)",
    "tier": "2.5 bpw",
-   "checkpoint_name": "LFM3-1.7B-EXL3-KFC-2.5bpw (sealed6 layer-ckpt only; not exported)",
+   "checkpoint_name": "LFM3-1.7B-EXL3-mul1-KF-calib-2.5bpw (sealed6 layer-ckpt only; not exported)",
    "eff_bpw": 2.51555,
    "eff_bpw_basis": "linear_excl_bf16_embed (sealed6 eff_bpw)",
    "total_eff_bpw": 4.56,
@@ -485,13 +485,13 @@
    "delta_ppl_pct": 14.37,
    "evidence_tier": "estimated_unexported",
    "status": "MISSING_SPEED",
-   "notes": "EXL3-KFC peer baseline (full calib/heal credit on same splits). Stock EXL3-mul1 has NOT been measured on LFM3-1.7B."
+   "notes": "In-house ExLlamaV3 mul1 trellis ablation baseline with our Kronecker-Fisher calibration + healing on the same splits (distinct from @spiritbuun's closed-source EXL3-KFC). Stock EXL3-mul1 has NOT been measured on LFM3-1.7B."
   },
   {
    "model": "LFM3-1.7B",
-   "format": "EXL3-KFC",
+   "format": "EXL3-mul1 (KF-calib)",
    "tier": "2.0 bpw",
-   "checkpoint_name": "LFM3-1.7B-EXL3-KFC-2.0bpw (sealed6 layer-ckpt only; not exported)",
+   "checkpoint_name": "LFM3-1.7B-EXL3-mul1-KF-calib-2.0bpw (sealed6 layer-ckpt only; not exported)",
    "eff_bpw": 2.01469,
    "eff_bpw_basis": "linear_excl_bf16_embed (sealed6 eff_bpw)",
    "total_eff_bpw": 4.135,
@@ -513,7 +513,7 @@
    "delta_ppl_pct": 31.92,
    "evidence_tier": "estimated_unexported",
    "status": "MISSING_SPEED",
-   "notes": "EXL3-KFC peer baseline (full calib/heal credit on same splits). Stock EXL3-mul1 has NOT been measured on LFM3-1.7B."
+   "notes": "In-house ExLlamaV3 mul1 trellis ablation baseline with our Kronecker-Fisher calibration + healing on the same splits (distinct from @spiritbuun's closed-source EXL3-KFC). Stock EXL3-mul1 has NOT been measured on LFM3-1.7B."
   },
   {
    "model": "LFM3-1.7B",
