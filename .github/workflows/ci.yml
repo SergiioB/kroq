@@ -17,6 +17,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install bubblewrap for downstream sandbox self-test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap
+
       - name: Install Python package and dev dependencies
         run: |
           python3 -m pip install --upgrade pip
