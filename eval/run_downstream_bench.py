@@ -373,6 +373,35 @@ def classify_failure(reason: str, stderr_tail: str) -> str:
     return "nonzero_exit" if reason == "nonzero_exit" else (reason or "failed")
 
 
+def _build_bwrap_cmd(bwrap: str, workdir: str, existing_dir_fn=os.path.isdir) -> List[str]:
+    """Build Bubblewrap command, masking optional host mount points only when present."""
+    cmd = [bwrap, "--ro-bind", "/", "/"]
+    for mount_point in ("/home", "/root", "/data"):
+        if existing_dir_fn(mount_point):
+            cmd.extend(["--tmpfs", mount_point])
+    cmd.extend([
+        "--tmpfs", "/tmp",
+        "--dir", "/tmp/work",
+        "--bind", workdir, "/tmp/work",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--unshare-net",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+        "--chdir", "/tmp/work",
+        "--clearenv",
+        "--setenv", "PATH", "/usr/bin:/bin",
+        "--setenv", "HOME", "/tmp/work",
+        "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "PYTHONIOENCODING", "utf-8",
+        "/usr/bin/python3", "-I", "/tmp/work/solution.py",
+    ])
+    return cmd
+
+
 def run_code_sandbox(
     script_code: str,
     timeout_s: float = 10.0,
@@ -401,31 +430,7 @@ def run_code_sandbox(
                 "sandbox_mode": "missing",
             }
         if sandbox_mode == "bwrap":
-            cmd = [
-                bwrap,
-                "--ro-bind", "/", "/",
-                "--tmpfs", "/home",
-                "--tmpfs", "/root",
-                "--tmpfs", "/data",
-                "--tmpfs", "/tmp",
-                "--dir", "/tmp/work",
-                "--bind", workdir, "/tmp/work",
-                "--dev", "/dev",
-                "--proc", "/proc",
-                "--unshare-net",
-                "--unshare-pid",
-                "--unshare-ipc",
-                "--unshare-uts",
-                "--die-with-parent",
-                "--new-session",
-                "--chdir", "/tmp/work",
-                "--clearenv",
-                "--setenv", "PATH", "/usr/bin:/bin",
-                "--setenv", "HOME", "/tmp/work",
-                "--setenv", "LANG", "C.UTF-8",
-                "--setenv", "PYTHONIOENCODING", "utf-8",
-                "/usr/bin/python3", "-I", "/tmp/work/solution.py",
-            ]
+            cmd = _build_bwrap_cmd(bwrap, workdir)
             cwd = workdir
             env = {}
         else:

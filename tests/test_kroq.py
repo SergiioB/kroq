@@ -740,7 +740,7 @@ def test_fp16_in_scales_and_nonfinite_guards() -> None:
 
 def test_bf16_safetensors_roundtrip_quantize_and_gate_proj_preference(tmp_path: Path) -> None:
     """BF16 checkpoints quantize cleanly (zero torch) and canonical gate_proj beats legacy g_proj."""
-    from safetensors.numpy import load_file
+    from kroq.format import load_safetensors_file, read_safetensors_header
 
     rng = np.random.default_rng(99)
     gate_w = rng.standard_normal((64, 256)).astype(np.float32) * 0.05
@@ -766,7 +766,9 @@ def test_bf16_safetensors_roundtrip_quantize_and_gate_proj_preference(tmp_path: 
     st_out = out_dir / "model.safetensors"
     assert verify_checkpoint_0ulp(st_out, allow_legacy_compat=False)["roundtrip_0ulp"] is True
     assert inspect_path(st_out, allow_legacy_compat=False)["linear_layers"] >= 1
-    tensors = load_file(str(st_out))
+    out_meta, _ = read_safetensors_header(st_out)
+    assert out_meta["model.norm.weight"]["dtype"] == "BF16"
+    tensors = load_safetensors_file(st_out)
     hdr = parse_header(tensors["model.layers.0.self_attn.gate_proj.kroq.header"], allow_legacy_compat=False)
     svh = tensors["model.layers.0.self_attn.gate_proj.kroq.svh"].view(np.float16).astype(np.float32)
     assert hdr.n_out == 64 and np.any(svh > 0.0)
@@ -1042,3 +1044,94 @@ def test_circular_seam_refine_chunked_m_gt_1024_beam_width() -> None:
     old_cost = _window_cost(states_before)
     new_cost = _window_cost(refined)
     assert np.all(new_cost <= old_cost + 1e-4)
+
+
+def test_issue12_bwrap_omits_missing_data_mount() -> None:
+    import importlib.util
+
+    eval_script = Path(__file__).resolve().parents[1] / "eval" / "run_downstream_bench.py"
+    spec = importlib.util.spec_from_file_location("run_downstream_bench", eval_script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cmd_no_data = mod._build_bwrap_cmd(
+        "/usr/bin/bwrap",
+        "/tmp/work_test",
+        existing_dir_fn=lambda p: p in ("/home", "/root"),
+    )
+    assert "/data" not in cmd_no_data
+    assert "--tmpfs" in cmd_no_data and "/home" in cmd_no_data
+
+    cmd_with_data = mod._build_bwrap_cmd(
+        "/usr/bin/bwrap",
+        "/tmp/work_test",
+        existing_dir_fn=lambda p: p in ("/home", "/root", "/data"),
+    )
+    idx = cmd_with_data.index("/data")
+    assert cmd_with_data[idx - 1] == "--tmpfs"
+
+
+def test_issue13_dry_run_metadata_only_and_bf16_passthrough_exact(tmp_path: Path, monkeypatch) -> None:
+    import json as _json
+    import struct as _struct
+    from kroq import quant as kroq_quant
+    from kroq.format import read_safetensors_header
+
+    rng = np.random.default_rng(13)
+    w_lin_f32 = rng.standard_normal((128, 256)).astype(np.float32)
+    w_lin_bf16 = (w_lin_f32.view(np.uint32) >> 16).astype("<u2").tobytes()
+    exp3d_f32 = rng.standard_normal((4, 32, 32)).astype(np.float32)
+    exp3d_bf16 = (exp3d_f32.view(np.uint32) >> 16).astype("<u2").tobytes()
+    norm_f32 = np.ones((128,), dtype=np.float32)
+    norm_bf16 = (norm_f32.view(np.uint32) >> 16).astype("<u2").tobytes()
+
+    hdr = {
+        "layers.0.linear.weight": {"dtype": "BF16", "shape": [128, 256], "data_offsets": [0, len(w_lin_bf16)]},
+        "layers.0.mlp.experts.weight": {
+            "dtype": "BF16",
+            "shape": [4, 32, 32],
+            "data_offsets": [len(w_lin_bf16), len(w_lin_bf16) + len(exp3d_bf16)],
+        },
+        "layers.0.norm.weight": {
+            "dtype": "BF16",
+            "shape": [128],
+            "data_offsets": [len(w_lin_bf16) + len(exp3d_bf16), len(w_lin_bf16) + len(exp3d_bf16) + len(norm_bf16)],
+        },
+    }
+    hdr_bytes = _json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+    in_st = tmp_path / "bf16_moe.safetensors"
+    with in_st.open("wb") as f:
+        f.write(_struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        f.write(w_lin_bf16)
+        f.write(exp3d_bf16)
+        f.write(norm_bf16)
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("dry_run must not read tensor payloads")
+
+    monkeypatch.setattr(kroq_quant, "load_safetensors_tensor", _boom)
+    monkeypatch.setattr(kroq_quant, "load_safetensors_file", _boom)
+    dry = quantize_safetensors_checkpoint(in_st, tmp_path / "never_created", tier="3.0", dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["plan"]["mckp_mode"] == "dry_run_metadata_only"
+    assert dry["plan"]["linear_layers"] == 1
+    assert dry["plan"]["passthrough_tensors"] == 2
+    assert dry["plan"]["passthrough_original_bytes"] == len(exp3d_bf16) + len(norm_bf16)
+    assert not (tmp_path / "never_created").exists()
+
+    monkeypatch.undo()
+    out_dir = tmp_path / "out_bf16_moe"
+    quantize_safetensors_checkpoint(in_st, out_dir, tier="3.0", dry_run=False, verify_0ulp=True)
+    out_st = out_dir / "model.safetensors"
+    out_meta, out_off = read_safetensors_header(out_st)
+    assert out_meta["layers.0.mlp.experts.weight"]["dtype"] == "BF16"
+    assert out_meta["layers.0.norm.weight"]["dtype"] == "BF16"
+    with out_st.open("rb") as f:
+        s0, e0 = out_meta["layers.0.mlp.experts.weight"]["data_offsets"]
+        f.seek(out_off + s0)
+        assert f.read(e0 - s0) == exp3d_bf16
+        s1, e1 = out_meta["layers.0.norm.weight"]["data_offsets"]
+        f.seek(out_off + s1)
+        assert f.read(e1 - s1) == norm_bf16
