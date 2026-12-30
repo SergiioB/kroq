@@ -67,7 +67,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 # [4/8] Python package, pytest & CLI entrypoints (kroq-quant / inspect / verify)
 # -----------------------------------------------------------------
 echo "[4/8] Python pytest + CLI end-to-end (kroq-quant, kroq-inspect, kroq-verify)..."
-pytest -q "${ROOT}/tests/test_kroq.py"
+pytest -q "${ROOT}/tests"
 python3 -m kroq.verify_cli --golden-file "${ROOT}/csrc/golden_vectors.json"
 python3 -m kroq.quant_cli --synthetic-smoke --tier iso-zipf --output "${TMP}/smoke_ckpt"
 python3 -m kroq.inspect_cli "${TMP}/smoke_ckpt/model.safetensors" --strict
@@ -84,84 +84,10 @@ python3 "${ROOT}/eval/run_downstream_bench.py" --self-test
 # [6/8] Intel Xe2 OpenCL kernels (ocloc bmg_g31 & bmg_g21, 0 B spill / 0 FP64)
 # -----------------------------------------------------------------
 echo "[6/8] Intel Xe2 OpenCL kernels (ocloc bmg_g31 & bmg_g21, 0 warn / 0 B spill / 0 FP64)..."
-if command -v ocloc >/dev/null 2>&1; then
-    python3 - "${ROOT}" "${TMP}" <<'PY'
-import pathlib, re, shutil, struct, subprocess, sys
-
-root = pathlib.Path(sys.argv[1])
-tmp = pathlib.Path(sys.argv[2])
-
-def check_spv_no_fp64(spv: bytes):
-    assert len(spv) >= 20 and struct.unpack_from("<I", spv, 0)[0] == 0x07230203
-    words = struct.unpack_from(f"<{len(spv)//4}I", spv, 0)
-    i = 5
-    cap_f64 = 0
-    type_f64 = 0
-    while i < len(words):
-        wc = words[i] >> 16
-        op = words[i] & 0xFFFF
-        assert wc > 0
-        if op == 17 and wc >= 2 and words[i + 1] == 10:  # OpCapability Float64
-            cap_f64 += 1
-        if op == 22 and wc >= 3 and words[i + 2] == 64:  # OpTypeFloat 64
-            type_f64 += 1
-        i += wc
-    return cap_f64, type_f64
-
-specs = [
-    ("kroq_decode.cl", "-cl-std=CL3.0", 14),
-    ("kroq_prefill.cl", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt", 11),
-]
-for fname, opts, expected_k in specs:
-    cl = root / "kernels" / "xe2" / fname
-    spv_base = tmp / f"{cl.stem}_spv"
-    ps = subprocess.run(
-        ["ocloc", "compile", "-file", str(cl), "-device", "bmg_g31",
-         "-options", opts, "-spv_only", "-output", str(spv_base), "-output_no_suffix"],
-        capture_output=True, text=True,
-    )
-    assert ps.returncode == 0, f"ocloc -spv_only failed for {fname}:\n{ps.stdout}\n{ps.stderr}"
-    spv_file = spv_base if spv_base.exists() else pathlib.Path(str(spv_base) + ".spv")
-    cap_f64, type_f64 = check_spv_no_fp64(spv_file.read_bytes())
-    assert cap_f64 == 0 and type_f64 == 0, f"FP64 in SPIR-V for {fname}"
-
-    for tgt in ("bmg_g31", "bmg_g21"):
-        out_base = tmp / f"{cl.stem}_{tgt}"
-        pc = subprocess.run(
-            ["ocloc", "compile", "-file", str(cl), "-device", tgt,
-             "-options", opts, "-output", str(out_base), "-output_no_suffix"],
-            capture_output=True, text=True,
-        )
-        assert pc.returncode == 0, f"ocloc compile failed {fname} {tgt}:\n{pc.stdout}\n{pc.stderr}"
-        combined = pc.stdout + "\n" + pc.stderr
-        assert not re.search(r"\bwarning\b", combined, re.I), f"Warnings in {fname} ({tgt}):\n{combined}"
-        bin_file = out_base if out_base.exists() else pathlib.Path(str(out_base) + ".bin")
-        dis = tmp / f"dis_{cl.stem}_{tgt}"
-        if dis.exists():
-            shutil.rmtree(dis)
-        dis.mkdir()
-        pd = subprocess.run(
-            ["ocloc", "disasm", "-file", str(bin_file), "-device", tgt, "-dump", str(dis)],
-            capture_output=True, text=True,
-        )
-        assert pd.returncode == 0, f"ocloc disasm failed {fname} {tgt}"
-        ze = (dis / ".ze_info").read_text()
-        spills = [int(x) for x in re.findall(r"spill_mem_size\s*:\s*(\d+)", ze)]
-        privs = [int(x) for x in re.findall(r"private_mem_size\s*:\s*(\d+)", ze)]
-        scratch = [int(x) for x in re.findall(r"scratch_size\s*:\s*(\d+)", ze)]
-        assert all(x == 0 for x in spills + privs + scratch), f"Non-zero spill/priv/scratch in {fname} ({tgt})"
-        assert not re.search(r"^has_scratch:\s*true\b", ze, re.I | re.M)
-        asms = list(dis.glob("*.asm"))
-        assert len(asms) == expected_k, f"{fname} ({tgt}): expected {expected_k} kernels, got {len(asms)}"
-        df_hits = sum(len(re.findall(r":df\b", a.read_text())) for a in asms)
-        assert df_hits == 0, f"FP64 :df found in {fname} ({tgt})"
-        print(f"  [PASS] {fname} [{tgt}]: {len(asms)} kernels, 0 warn, 0 B spill/priv/scratch, 0 FP64")
-PY
-elif [[ "${KROQ_REQUIRE_OCLOC:-0}" == "1" ]]; then
-    echo "  [FAIL] ocloc not found on PATH and KROQ_REQUIRE_OCLOC=1"
-    exit 1
+if [[ "${KROQ_REQUIRE_OCLOC:-0}" == "1" ]]; then
+    python3 "${ROOT}/scripts/check_xe2_ocloc.py" --repo-root "${ROOT}" --require
 else
-    echo "  [SKIP] ocloc not installed on PATH (install intel-ocloc to run Xe2 ISA/0-spill gate)"
+    python3 "${ROOT}/scripts/check_xe2_ocloc.py" --repo-root "${ROOT}"
 fi
 
 # -----------------------------------------------------------------
@@ -256,11 +182,11 @@ secret_patterns = [
     ("OpenAI/API key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
     ("AWS key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("Private IP", re.compile(r"\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)\b")),
-    ("Personal path", re.compile(r"(?:/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+|C:\\\\Users\\\\|/data/nvme-gen4/|/tmp/kroq_swarm)")),
+    ("Personal path", re.compile(r"(?:/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+|C:\\\\Users\\\\|/data/nvme-gen4/|/tmp/(?:kroq_swarm|xe-serve-[A-Za-z0-9._-]+))")),
     ("Email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
 ]
 noncomm_code_pat = re.compile(r"\b(?:MITNC|stq[_-]codec|beamivalice)\b", re.I)
-internal_jargon_pat = re.compile(r"\b(?:KROQ_SWARM_ROOT|Audit\s*#29|SKILL\s+xe-serve)\b")
+internal_jargon_pat = re.compile(r"\b(?:KROQ_SWARM_ROOT|Audit\s*#29|audit29|SKILL\s+xe-serve)\b")
 
 scanned = 0
 spdx_checked = 0

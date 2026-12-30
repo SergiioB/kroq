@@ -271,6 +271,10 @@ def build_header(
         raise ValueError(f"Invalid state_bits={state_bits}; must be 16 or 18")
     if n_out <= 0 or k_in <= 0 or n_pad < n_out or k_pad < k_in:
         raise ValueError(f"Invalid dims ({n_out},{k_in}) pad ({n_pad},{k_pad})")
+    if n_pad % 16 != 0:
+        raise ValueError(f"Fail-closed: n_pad={n_pad} must be a multiple of 16")
+    if (int(flags) & FLAG_USE_H128_OUT) and (n_pad % 128) != 0:
+        raise ValueError(f"Fail-closed: n_pad={n_pad} must be a multiple of 128 when FLAG_USE_H128_OUT is set")
     if k_pad % TILE_LEN != 0:
         raise ValueError(f"k_pad={k_pad} must be a multiple of {TILE_LEN}")
     n_tiles = (n_pad * k_pad) // TILE_LEN
@@ -344,6 +348,12 @@ def parse_header(raw: Any, allow_legacy_compat: bool = True) -> KroqHeader:
     n16 = validate_n16(ka * 16 + p16)
     if n_out <= 0 or k_in <= 0 or n_pad < n_out or k_pad < k_in or (k_pad % TILE_LEN) != 0:
         raise ValueError(f"Fail-closed: invalid dims ({n_out},{k_in}) pad ({n_pad},{k_pad})")
+    if (n_pad % 16) != 0:
+        raise ValueError(f"Fail-closed: n_pad={n_pad} is not aligned to 16")
+    if (flags & FLAG_USE_H128_OUT) and (n_pad % 128) != 0:
+        raise ValueError(
+            f"Fail-closed: n_pad={n_pad} is not aligned to H_128 output block when FLAG_USE_H128_OUT is set"
+        )
     if words_per_tile != n16:
         raise ValueError(f"Fail-closed: words_per_tile={words_per_tile} != n16={n16}")
     expect_tiles = (n_pad * k_pad) // TILE_LEN

@@ -28,7 +28,7 @@ test: csrc
 	./$(BUILD)/test_kroq_ref
 	PYTHONPATH=python $(PYTHON) examples/verify_cpp20_roundtrip.py --verifier ./$(BUILD)/kroq_verify_cpp20
 	PYTHONPATH=python $(PYTHON) examples/quickstart.py
-	PYTHONPATH=python pytest -q tests/test_kroq.py
+	PYTHONPATH=python pytest -q tests
 	$(PYTHON) eval/run_downstream_bench.py --self-test
 
 verify:

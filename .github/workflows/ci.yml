@@ -22,6 +22,18 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install -e ".[dev]"
 
+      - name: Run expanded pytest suite (all 1/8-bpw rungs, B=16/18, out-of-spec rejections, fuzz, golden tile3)
+        run: |
+          python3 -m pytest -v tests/
+
+      - name: Run quickstart example (KRQ1 row-major + permuted TC16 matvec)
+        run: |
+          python3 examples/quickstart.py
+
+      - name: Run Xe2 ocloc 0-spill / 0-FP64 check (auto-detects ocloc; explicit SKIP if absent)
+        run: |
+          python3 scripts/check_xe2_ocloc.py
+
       - name: Run KroQ offline verification suite (C11, C++20, CUDA emu, pytest, eval, static Lean, hygiene)
         run: |
           bash scripts/verify_all.sh
