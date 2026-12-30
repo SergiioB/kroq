@@ -1660,7 +1660,7 @@ def self_test() -> None:
         "open('local_ok.txt', 'w').write('ok')\n"
     )
     iso = run_code_sandbox(iso_script, timeout_s=5.0, sandbox_mode="bwrap")
-    ok("sandbox_isolation", iso["passed"] and iso["sandbox_mode"] == "bwrap", f"reason={iso['reason']}")
+    ok("sandbox_isolation", iso["passed"] and iso["sandbox_mode"] == "bwrap", f"reason={iso['reason']}" + ("" if iso["passed"] else f" stderr={iso['stderr_tail']!r}"))
     timeout_res = run_code_sandbox("while True:\n    pass\n", timeout_s=0.5, sandbox_mode="bwrap")
     ok("sandbox_timeout", (not timeout_res["passed"]) and timeout_res["reason"] == "timeout", f"reason={timeout_res['reason']}")
 
