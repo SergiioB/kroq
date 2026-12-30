@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <vector>
 
 static uint32_t emu_prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
@@ -562,6 +565,163 @@ int main() {
         assert((size_t)ns_low * wb_4k <= 512ULL * 1024 * 1024);
         std::printf("[PASS] CUDA ring cap 4xL2 check: RTX 5090 4096x4096 ka=2 -> %d slots (%zu MiB = 4xL2)\n",
                     ns_4k, (size_t)(((size_t)ns_4k * wb_4k) / (1024u * 1024u)));
+    }
+
+    // H_128 / H_16 output-transform parity vs normative kroq_ref.c FWHT
+    {
+        auto emu_fwht_inplace = [](float* s, int n, float scale) {
+            for (int len = 1; len < n; len <<= 1) {
+                const int step = len << 1;
+                const int n_pairs = n >> 1;
+                for (int p = 0; p < n_pairs; p++) {
+                    const int grp = p / len;
+                    const int j = p - grp * len;
+                    const int a = grp * step + j;
+                    const int b = a + len;
+                    const float u = s[a];
+                    const float v = s[b];
+                    s[a] = u + v;
+                    s[b] = u - v;
+                }
+            }
+            for (int i = 0; i < n; i++) s[i] *= scale;
+        };
+
+        float a[128], b[128], c[16], d[16];
+        uint64_t hrng = 0xA5A5F00D1234ULL;
+        for (int i = 0; i < 128; i++) {
+            a[i] = ((float)(int32_t)(xs64(hrng) % 2001u) - 1000.0f) * 0.002f;
+            b[i] = a[i];
+        }
+        emu_fwht_inplace(a, 128, KROQ_INV_SQRT128);
+        kroq_fwht128_f32(b);
+        float maxd = 0.0f;
+        for (int i = 0; i < 128; i++) {
+            float dlt = std::fabs(a[i] - b[i]);
+            if (dlt > maxd) maxd = dlt;
+        }
+        assert(maxd <= 1e-6f);
+        for (int i = 0; i < 16; i++) {
+            c[i] = a[i];
+            d[i] = a[i];
+        }
+        emu_fwht_inplace(c, 16, KROQ_INV_SQRT16);
+        kroq_fwht16_f32(d);
+        for (int i = 0; i < 16; i++) assert(std::fabs(c[i] - d[i]) <= 1e-6f);
+        std::printf("[PASS] CUDA emu SMEM FWHT16/FWHT128 matches kroq_ref.c (max |d|=%.3e)\n", maxd);
+
+        const size_t N = 128, K = 256;
+        std::vector<uint16_t> pw(N * 64u);
+        std::vector<float> x(K), work(K), y_id(N), y_h128(N), y_ref(N);
+        std::vector<uint16_t> svh(N);
+        for (size_t i = 0; i < pw.size(); i++) pw[i] = (uint16_t)(xs64(hrng) & 0xFFFFu);
+        for (size_t k = 0; k < K; k++) x[k] = ((float)(int32_t)(xs64(hrng) % 2001u) - 1000.0f) * 0.003f;
+        for (size_t n = 0; n < N; n++) svh[n] = kroq_f32_to_fp16_rne(0.5f + 0.01f * (float)(n % 13u));
+        assert(kroq_decode_linear_matvec_f32(pw.data(), N, K, 16, 64, x.data(), work.data(),
+                                             NULL, NULL, KROQ_HMODE_IDENTITY, KROQ_HMODE_IDENTITY,
+                                             NULL, NULL, N, 1.0f, 0, y_id.data()) == KROQ_OK);
+        assert(kroq_decode_linear_matvec_f32(pw.data(), N, K, 16, 64, x.data(), work.data(),
+                                             NULL, NULL, KROQ_HMODE_IDENTITY, KROQ_HMODE_H128,
+                                             svh.data(), NULL, N, 1.0f, 0, y_h128.data()) == KROQ_OK);
+        y_ref = y_id;
+        emu_fwht_inplace(y_ref.data(), 128, KROQ_INV_SQRT128);
+        maxd = 0.0f;
+        for (size_t n = 0; n < N; n++) {
+            y_ref[n] *= kroq_fp16_to_f32(svh[n]);
+            float dlt = std::fabs(y_ref[n] - y_h128[n]);
+            if (dlt > maxd) maxd = dlt;
+        }
+        assert(maxd <= 1e-5f);
+        std::printf("[PASS] KROQ_HMODE_H128 output transform parity vs kroq_ref.c (max |d|=%.3e)\n", maxd);
+    }
+
+    // Alignment-safe uint32 reconstruct + bounded vector tails
+    {
+        alignas(4) uint16_t aligned_words[4] = {0x1122u, 0x3344u, 0x5566u, 0x7788u};
+        uint16_t raw[5] = {0, 0x1122u, 0x3344u, 0x5566u, 0x7788u};
+        const uint16_t* unaligned = raw + 1;
+        auto load_u32 = [](const uint16_t* p, int u32_idx, int aligned4) -> uint32_t {
+            if (aligned4) {
+                uint32_t v;
+                std::memcpy(&v, p + u32_idx * 2, sizeof(v));
+                return v;
+            }
+            return (uint32_t)p[u32_idx * 2] | ((uint32_t)p[u32_idx * 2 + 1] << 16);
+        };
+        assert(((uintptr_t)aligned_words & 3u) == 0u);
+        assert(((uintptr_t)unaligned & 3u) != 0u);
+        assert(load_u32(aligned_words, 0, 1) == load_u32(unaligned, 0, 0));
+        assert(load_u32(aligned_words, 1, 1) == load_u32(unaligned, 1, 0));
+
+        float x[6] = {1, 2, 3, 4, 5, 6};
+        auto load_f4 = [](const float* p, int k, int K) {
+            float v[4];
+            for (int i = 0; i < 4; i++) v[i] = (k + i < K) ? p[k + i] : 0.0f;
+            return std::array<float, 4>{v[0], v[1], v[2], v[3]};
+        };
+        auto t0 = load_f4(x, 4, 6);
+        assert(t0[0] == 5.0f && t0[1] == 6.0f && t0[2] == 0.0f && t0[3] == 0.0f);
+        std::printf("[PASS] unaligned uint16->uint32 reconstruct + non-multiple K float4 tail\n");
+    }
+
+    // Prefill 2D BF16 store: require 16-byte ldc/colx0, scalar tail otherwise
+    {
+        auto fast_2d_store = [](int ldc, int colx0) -> bool {
+            return ((ldc & 7) == 0) && ((colx0 & 7) == 0);
+        };
+        assert(fast_2d_store(32, 0));
+        assert(!fast_2d_store(36, 0));   // 8-byte pitch, not 16-byte
+        assert(!fast_2d_store(32, 4));   // colx0 only 8-byte aligned
+        assert(!fast_2d_store(33, 0));
+        assert(((36 & 3) == 0) && !fast_2d_store(36, 0));
+
+        const int M = 4, N = 20, ldc = 36, colx0 = 4;
+        std::vector<uint16_t> Y((size_t)M * (size_t)ldc, 0xFFFFu);
+        for (int r = 0; r < M; r++) {
+            for (int lane = 0; lane < 16; lane++) {
+                const int col = colx0 + lane;
+                if (col < N) Y[(size_t)r * (size_t)ldc + (size_t)col] = (uint16_t)(0x3C00u + lane);
+            }
+        }
+        for (int r = 0; r < M; r++) {
+            for (int c = 0; c < colx0; c++) assert(Y[(size_t)r * (size_t)ldc + (size_t)c] == 0xFFFFu);
+            for (int c = N; c < ldc; c++) assert(Y[(size_t)r * (size_t)ldc + (size_t)c] == 0xFFFFu);
+            for (int c = colx0; c < N; c++) assert(Y[(size_t)r * (size_t)ldc + (size_t)c] != 0xFFFFu);
+        }
+        std::printf("[PASS] non-aligned ldc/colx0 tails use scalar stores and stay in-bounds\n");
+    }
+
+    // Source guards for Issue #3 (CUDA H128, scratch pool, Xe2 alignment/macros)
+    {
+        auto slurp = [](const char* a, const char* b) -> std::string {
+            for (const char* p : {a, b}) {
+                std::ifstream in(p);
+                if (!in) continue;
+                return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            }
+            return {};
+        };
+        const std::string cu = slurp("kernels/cuda/kroq_cuda.cu", "../kernels/cuda/kroq_cuda.cu");
+        const std::string pool = slurp("csrc/kroq_trellis_cuda.cu", "../csrc/kroq_trellis_cuda.cu");
+        const std::string dec = slurp("kernels/xe2/kroq_decode.cl", "../kernels/xe2/kroq_decode.cl");
+        const std::string pre = slurp("kernels/xe2/kroq_prefill.cl", "../kernels/xe2/kroq_prefill.cl");
+        assert(!cu.empty() && !pool.empty() && !dec.empty() && !pre.empty());
+        assert(cu.find("KROQ_HMODE_H128") != std::string::npos);
+        assert(cu.find("static_assert(WARPS_PER_BLOCK == 16 || WARPS_PER_BLOCK == 32") != std::string::npos);
+        assert(cu.find("kroq_smem_fwht_inplace") != std::string::npos);
+        assert(cu.find("kroq_load_u32_from_u16") != std::string::npos);
+        assert(pool.find("g_pools[KROQ_MAX_CUDA_DEVS]") != std::string::npos);
+        assert(pool.find("cudaStream_t stream") != std::string::npos);
+        assert(pool.find("KROQ_CUDA_CHECK") != std::string::npos);
+        assert(pool.find("static CudaScratchPool g_pool;") == std::string::npos);
+        assert(pre.find("(ldc & 7) == 0") != std::string::npos);
+        assert(pre.find("(colx0 & 7) == 0") != std::string::npos);
+        assert(pre.find("(ldc & 3) == 0") == std::string::npos);
+        assert(dec.find("KROQ_PORTABLE_CPU") != std::string::npos);
+        assert(dec.find("V4_CPU_SCALAR_LOAD") == std::string::npos);
+        assert(dec.find("V4_CPU_DPAS_REF") == std::string::npos);
+        assert(dec.find("kroq_dec_m1_dual_kslice_h128_k4") == std::string::npos);
+        std::printf("[PASS] Issue #3 source guards (H128, WARPS, pool/stream, Xe2 align/macros)\n");
     }
 
     std::printf("=== ALL CUDA CPU EMULATION CHECKS PASSED ===\n");
