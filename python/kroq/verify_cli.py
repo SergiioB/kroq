@@ -26,11 +26,15 @@ from .quant import verify_checkpoint_0ulp
 
 def _default_golden_path() -> Path:
     here = Path(__file__).resolve()
+    # Installed wheel/package data first, then repo checkout csrc/ fallback.
+    pkg_cand = here.parent / "golden_vectors.json"
+    if pkg_cand.exists():
+        return pkg_cand
     for parent in here.parents:
         cand = parent / "csrc" / "golden_vectors.json"
         if cand.exists():
             return cand
-    raise FileNotFoundError("Could not locate csrc/golden_vectors.json; pass --golden-file")
+    raise FileNotFoundError("Could not locate golden_vectors.json; pass --golden-file")
 
 
 def verify_golden_vectors(golden_path: Path) -> Dict[str, Any]:
