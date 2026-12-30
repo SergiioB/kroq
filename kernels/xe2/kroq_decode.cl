@@ -281,7 +281,7 @@ inline int v4_quad_cubic02_3600_i8_b18(const uint s0, const uint s1, const uint 
 // ---------------------------------------------------------------------------
 // Coalesced Tile Load + Shuffle Helpers (K = 4.0)
 // ---------------------------------------------------------------------------
-#ifdef V4_CPU_SCALAR_LOAD
+#ifdef KROQ_PORTABLE_CPU
 #define V4_READ_TILE_K4(tw, lane, w0, w1) \
     const uint w0 = v4_load_word_be16((tw)[(lane)]); \
     const uint w1 = v4_load_word_be16((tw)[(lane) + 16]);
@@ -560,24 +560,28 @@ __kernel void kroq_audit_0x3600_i8_b18_k4(
 //     h_mode: 0 = identity, 1 = H_16 (scale 0.25), 2 = H_128 = H_8 x H_16 (1/sqrt(128))
 // ===========================================================================
 
-#define V4_DUAL_KSLICE_EPILOGUE_16(DOT_W, N0, SG, LANE, SVH, OUT_BF16, H_MODE, SLM16) \
+#define V4_DUAL_KSLICE_EPILOGUE_16(DOT_W, N0, SG, LANE, SVH, OUT_BF16, H_MODE, SLM16, N_TOT) \
     if ((H_MODE) == 0) { \
         if ((LANE) == 0) { \
             const int _row = (N0) + (SG); \
-            (OUT_BF16)[_row] = v4_f32_to_bf16_rne((DOT_W) * (float)(SVH)[_row]); \
+            if (_row < (N_TOT)) { \
+                (OUT_BF16)[_row] = v4_f32_to_bf16_rne((DOT_W) * (float)(SVH)[_row]); \
+            } \
         } \
     } else { \
-        if ((LANE) == 0) (SLM16)[(SG)] = (DOT_W); \
+        if ((LANE) == 0) (SLM16)[(SG)] = ((N0) + (SG) < (N_TOT)) ? (DOT_W) : 0.0f; \
         barrier(CLK_LOCAL_MEM_FENCE); \
         if ((SG) == 0) { \
             const float _hv = v4_fwht16_lane((SLM16)[(LANE)], (LANE)) * V4_INV_SQRT16; \
             const int _row = (N0) + (LANE); \
-            (OUT_BF16)[_row] = v4_f32_to_bf16_rne(_hv * (float)(SVH)[_row]); \
+            if (_row < (N_TOT)) { \
+                (OUT_BF16)[_row] = v4_f32_to_bf16_rne(_hv * (float)(SVH)[_row]); \
+            } \
         } \
     }
 
 // Specialized K=4.0 (32 u32/tile, coalesced block_read2 + shuffle_up, 0 SLM LUT!)
-// Grid: (N / 16 * 256, 1, 1) for h_mode in {0, 1}; for h_mode == 2 use kroq_dec_m1_dual_kslice_h128_k4
+// Grid: (N / 16 * 256, 1, 1) for h_mode in {0, 1}; for h_mode == 2 use kroq_dec_m1_dual_kslice
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1)))
 __kernel void kroq_dec_m1_dual_kslice_k4(
     __global const uint *__restrict W_trel, // [N, K/256, 32] uint32
@@ -594,9 +598,10 @@ __kernel void kroq_dec_m1_dual_kslice_k4(
     const int n0   = (int)get_group_id(0) * 16;
     const int row  = n0 + sg;
     if (n0 >= N) return;
+    const int live_row = (row < N);
 
-    const int n_tiles = K >> 8;
-    __global const uint *wrow = W_trel + (size_t)row * (size_t)n_tiles * 32u;
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
+    __global const uint *wrow = W_trel + (size_t)(live_row ? row : 0) * (size_t)n_tiles * 32u;
 
     // Dual K-slices in SEPARATE FP32 accumulators (bit-exact reduction order!)
     float acc0 = 0.0f;
@@ -610,7 +615,7 @@ __kernel void kroq_dec_m1_dual_kslice_k4(
         acc0 += v4_dot_tile_k4_horner(wrow + (size_t)t * 32u, x_h16 + (size_t)t * 256u, lane);
     }
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row);
+    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, N);
 }
 
 // Specialized K=4.0 with full H_128 = H_8 x H_16 output transform (128 cols/WG, 0 SLM LUT!)
@@ -630,7 +635,7 @@ __kernel void kroq_dec_m1_dual_kslice(
     __local float slm_blk[8][16];             // 512 B pure reduction scratch (ZERO LUT!)
     const int sg   = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int n_tiles = K >> 8;
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
 
     if (h_mode == 2) {
         const int n0 = (int)get_group_id(0) * 128;
@@ -639,19 +644,22 @@ __kernel void kroq_dec_m1_dual_kslice(
         #pragma unroll 1
         for (int g = 0; g < 8; ++g) {
             const int row = n0 + g * 16 + sg;
-            __global const ushort *wrow = W_trel + (size_t)row * (size_t)n_tiles * (size_t)total_u16;
+            const int live_row = (row < N);
+            __global const ushort *wrow = W_trel + (size_t)(live_row ? row : 0) * (size_t)n_tiles * (size_t)total_u16;
             float acc0 = 0.0f;
             float acc1 = 0.0f;
             int t = 0;
-            for (; t + 1 < n_tiles; t += 2) {
-                acc0 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 0) * total_u16, x_h16 + (size_t)(t + 0) * 256u, ka, frac_mask16, total_u16, lane);
-                acc1 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 1) * total_u16, x_h16 + (size_t)(t + 1) * 256u, ka, frac_mask16, total_u16, lane);
-            }
-            if (t < n_tiles) {
-                acc0 += v4_dot_tile_generic_horner(wrow + (size_t)t * total_u16, x_h16 + (size_t)t * 256u, ka, frac_mask16, total_u16, lane);
+            if (live_row) {
+                for (; t + 1 < n_tiles; t += 2) {
+                    acc0 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 0) * total_u16, x_h16 + (size_t)(t + 0) * 256u, ka, frac_mask16, total_u16, lane);
+                    acc1 += v4_dot_tile_generic_horner(wrow + (size_t)(t + 1) * total_u16, x_h16 + (size_t)(t + 1) * 256u, ka, frac_mask16, total_u16, lane);
+                }
+                if (t < n_tiles) {
+                    acc0 += v4_dot_tile_generic_horner(wrow + (size_t)t * total_u16, x_h16 + (size_t)t * 256u, ka, frac_mask16, total_u16, lane);
+                }
             }
             const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-            if (lane == 0) slm_blk[g][sg] = dot_w;
+            if (lane == 0) slm_blk[g][sg] = live_row ? dot_w : 0.0f;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg < 8) {
@@ -664,13 +672,16 @@ __kernel void kroq_dec_m1_dual_kslice(
                 slm_blk[0][lane], slm_blk[1][lane], slm_blk[2][lane], slm_blk[3][lane],
                 slm_blk[4][lane], slm_blk[5][lane], slm_blk[6][lane], slm_blk[7][lane], sg);
             const int row = n0 + sg * 16 + lane;
-            Out_bf16[row] = v4_f32_to_bf16_rne(v * (float)Svh[row]);
+            if (row < N) {
+                Out_bf16[row] = v4_f32_to_bf16_rne(v * (float)Svh[row]);
+            }
         }
     } else {
         const int n0 = (int)get_group_id(0) * 16;
         if (n0 >= N) return;
         const int row = n0 + sg;
-        __global const ushort *wrow = W_trel + (size_t)row * (size_t)n_tiles * (size_t)total_u16;
+        const int live_row = (row < N);
+        __global const ushort *wrow = W_trel + (size_t)(live_row ? row : 0) * (size_t)n_tiles * (size_t)total_u16;
         float acc0 = 0.0f;
         float acc1 = 0.0f;
         int t = 0;
@@ -682,7 +693,7 @@ __kernel void kroq_dec_m1_dual_kslice(
             acc0 += v4_dot_tile_generic_horner(wrow + (size_t)t * total_u16, x_h16 + (size_t)t * 256u, ka, frac_mask16, total_u16, lane);
         }
         const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-        V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_blk[0]);
+        V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_blk[0], N);
     }
 }
 
@@ -700,8 +711,9 @@ __kernel void kroq_dec_m1_dual_kslice_k2(
     const int lane = (int)get_sub_group_local_id();
     const int n0   = (int)get_group_id(0) * 16;
     if (n0 >= N) return;
-    const int n_tiles = K >> 8;
-    __global const uint *wrow = W_trel + (size_t)(n0 + sg) * (size_t)n_tiles * 16u;
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
+    const int live_row = ((n0 + sg) < N);
+    __global const uint *wrow = W_trel + (size_t)(live_row ? (n0 + sg) : 0) * (size_t)n_tiles * 16u;
     float acc0 = 0.0f, acc1 = 0.0f;
     int t = 0;
     for (; t + 1 < n_tiles; t += 2) {
@@ -710,7 +722,7 @@ __kernel void kroq_dec_m1_dual_kslice_k2(
     }
     if (t < n_tiles) acc0 += v4_dot_tile_k2_horner(wrow + (size_t)t * 16u, x_h16 + (size_t)t * 256u, lane);
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row);
+    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, N);
 }
 
 // Specialized K=3.0 (48 u16/tile = 96 B, 3 u16/lane + shuffle_up), Dual-K-Slice, 0 SLM LUT!
@@ -727,8 +739,9 @@ __kernel void kroq_dec_m1_dual_kslice_k3(
     const int lane = (int)get_sub_group_local_id();
     const int n0   = (int)get_group_id(0) * 16;
     if (n0 >= N) return;
-    const int n_tiles = K >> 8;
-    __global const ushort *wrow = W_trel + (size_t)(n0 + sg) * (size_t)n_tiles * 48u;
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
+    const int live_row = ((n0 + sg) < N);
+    __global const ushort *wrow = W_trel + (size_t)(live_row ? (n0 + sg) : 0) * (size_t)n_tiles * 48u;
     float acc0 = 0.0f, acc1 = 0.0f;
     int t = 0;
     for (; t + 1 < n_tiles; t += 2) {
@@ -737,7 +750,7 @@ __kernel void kroq_dec_m1_dual_kslice_k3(
     }
     if (t < n_tiles) acc0 += v4_dot_tile_k3_horner(wrow + (size_t)t * 48u, x_h16 + (size_t)t * 256u, lane);
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row);
+    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, N);
 }
 
 // Specialized K=5.0 (80 u16/tile = 160 B, 5 u16/lane + shuffle_up), Dual-K-Slice, 0 SLM LUT!
@@ -754,8 +767,9 @@ __kernel void kroq_dec_m1_dual_kslice_k5(
     const int lane = (int)get_sub_group_local_id();
     const int n0   = (int)get_group_id(0) * 16;
     if (n0 >= N) return;
-    const int n_tiles = K >> 8;
-    __global const ushort *wrow = W_trel + (size_t)(n0 + sg) * (size_t)n_tiles * 80u;
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
+    const int live_row = ((n0 + sg) < N);
+    __global const ushort *wrow = W_trel + (size_t)(live_row ? (n0 + sg) : 0) * (size_t)n_tiles * 80u;
     float acc0 = 0.0f, acc1 = 0.0f;
     int t = 0;
     for (; t + 1 < n_tiles; t += 2) {
@@ -764,7 +778,7 @@ __kernel void kroq_dec_m1_dual_kslice_k5(
     }
     if (t < n_tiles) acc0 += v4_dot_tile_k5_horner(wrow + (size_t)t * 80u, x_h16 + (size_t)t * 256u, lane);
     const float dot_w = sub_group_reduce_add(acc0) + sub_group_reduce_add(acc1);
-    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row);
+    V4_DUAL_KSLICE_EPILOGUE_16(dot_w, n0, sg, lane, Svh, Out_bf16, h_mode, slm_row, N);
 }
 
 // ===========================================================================
@@ -796,9 +810,10 @@ __kernel void kroq_pair_dec_gateup_silu(
     const int n0   = (int)get_group_id(0) * 16;
     if (n0 >= N) return;
     const int row     = n0 + sg;
-    const int n_tiles = K >> 8;
-    __global const uint *wg = W_gate + (size_t)row * (size_t)n_tiles * 32u;
-    __global const uint *wu = W_up   + (size_t)row * (size_t)n_tiles * 32u;
+    const int live_row = (row < N);
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
+    __global const uint *wg = W_gate + (size_t)(live_row ? row : 0) * (size_t)n_tiles * 32u;
+    __global const uint *wu = W_up   + (size_t)(live_row ? row : 0) * (size_t)n_tiles * 32u;
 
     float g_acc0 = 0.0f, g_acc1 = 0.0f;
     float u_acc0 = 0.0f, u_acc1 = 0.0f;
@@ -806,9 +821,9 @@ __kernel void kroq_pair_dec_gateup_silu(
     for (int t = 0; t < n_tiles; ++t) {
         // Cooperative load of x[k_base..k_base+255] + single suh + H_16 in-SG butterfly!
         const int x_idx = t * 256 + tid;
-        float xv = (float)x_raw[x_idx];
+        float xv = (x_idx < K) ? (float)x_raw[x_idx] : 0.0f;
         if (apply_in_h16) {
-            if (suh != 0) xv *= (float)suh[x_idx];
+            if (suh != 0 && x_idx < K) xv *= (float)suh[x_idx];
             xv = v4_fwht16_lane(xv, lane) * V4_INV_SQRT16;
         }
         slm_x[tid] = (half)xv;
@@ -848,14 +863,14 @@ __kernel void kroq_pair_dec_gateup_silu(
     const float g_dot = sub_group_reduce_add(g_acc0) + sub_group_reduce_add(g_acc1);
     const float u_dot = sub_group_reduce_add(u_acc0) + sub_group_reduce_add(u_acc1);
     if (apply_out_h16) {
-        if (lane == 0) { slm_g[sg] = g_dot; slm_u[sg] = u_dot; }
+        if (lane == 0) { slm_g[sg] = live_row ? g_dot : 0.0f; slm_u[sg] = live_row ? u_dot : 0.0f; }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
-            const float gv = v4_fwht16_lane(slm_g[lane], lane) * V4_INV_SQRT16 * (float)Svh_g[n0 + lane];
-            const float uv = v4_fwht16_lane(slm_u[lane], lane) * V4_INV_SQRT16 * (float)Svh_u[n0 + lane];
-            Out_bf16[n0 + lane] = v4_f32_to_bf16_rne(v4_silu_f32(gv) * uv);
+            const float gv = v4_fwht16_lane(slm_g[lane], lane) * V4_INV_SQRT16 * ((n0 + lane < N) ? (float)Svh_g[n0 + lane] : 0.0f);
+            const float uv = v4_fwht16_lane(slm_u[lane], lane) * V4_INV_SQRT16 * ((n0 + lane < N) ? (float)Svh_u[n0 + lane] : 0.0f);
+            if (n0 + lane < N) Out_bf16[n0 + lane] = v4_f32_to_bf16_rne(v4_silu_f32(gv) * uv);
         }
-    } else if (lane == 0) {
+    } else if (lane == 0 && live_row) {
         const float gv = g_dot * (float)Svh_g[row];
         const float uv = u_dot * (float)Svh_u[row];
         Out_bf16[row] = v4_f32_to_bf16_rne(v4_silu_f32(gv) * uv);
@@ -897,12 +912,14 @@ __kernel void kroq_triple_dec_qkv(
     const int n0   = (int)get_group_id(0) * 16;
     if (n0 >= N_q) return;
     const int row     = n0 + sg;
+    const int live_row = (row < N_q);
     const int do_kv   = (n0 < N_kv);         // UNIFORM across entire WG!
-    const int n_tiles = K >> 8;
+    const int live_kv = (do_kv && row < N_kv);
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
 
-    __global const uint *wq = W_q + (size_t)row * (size_t)n_tiles * 32u;
-    __global const uint *wk = W_k + (size_t)(do_kv ? row : 0) * (size_t)n_tiles * 32u;
-    __global const uint *wv = W_v + (size_t)(do_kv ? row : 0) * (size_t)n_tiles * 32u;
+    __global const uint *wq = W_q + (size_t)(live_row ? row : 0) * (size_t)n_tiles * 32u;
+    __global const uint *wk = W_k + (size_t)(live_kv ? row : 0) * (size_t)n_tiles * 32u;
+    __global const uint *wv = W_v + (size_t)(live_kv ? row : 0) * (size_t)n_tiles * 32u;
 
     float q_acc0 = 0.0f, q_acc1 = 0.0f;
     float k_acc0 = 0.0f, k_acc1 = 0.0f;
@@ -910,9 +927,9 @@ __kernel void kroq_triple_dec_qkv(
 
     for (int t = 0; t < n_tiles; ++t) {
         const int x_idx = t * 256 + tid;
-        float xv = (float)x_raw[x_idx];
+        float xv = (x_idx < K) ? (float)x_raw[x_idx] : 0.0f;
         if (apply_in_h16) {
-            if (suh != 0) xv *= (float)suh[x_idx];
+            if (suh != 0 && x_idx < K) xv *= (float)suh[x_idx];
             xv = v4_fwht16_lane(xv, lane) * V4_INV_SQRT16;
         }
         slm_x[tid] = (half)xv;
@@ -971,14 +988,14 @@ __kernel void kroq_triple_dec_qkv(
     const float v_dot = do_kv ? (sub_group_reduce_add(v_acc0) + sub_group_reduce_add(v_acc1)) : 0.0f;
     if (apply_out_h16) {
         if (lane == 0) {
-            slm_q[sg] = q_dot;
-            if (do_kv) { slm_k[sg] = k_dot; slm_v[sg] = v_dot; }
+            slm_q[sg] = live_row ? q_dot : 0.0f;
+            if (do_kv) { slm_k[sg] = live_kv ? k_dot : 0.0f; slm_v[sg] = live_kv ? v_dot : 0.0f; }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
-            const float qv = v4_fwht16_lane(slm_q[lane], lane) * V4_INV_SQRT16 * (float)Svh_q[n0 + lane];
-            Out_q[n0 + lane] = v4_f32_to_bf16_rne(qv);
-            if (do_kv) {
+            const float qv = v4_fwht16_lane(slm_q[lane], lane) * V4_INV_SQRT16 * ((n0 + lane < N_q) ? (float)Svh_q[n0 + lane] : 0.0f);
+            if (n0 + lane < N_q) Out_q[n0 + lane] = v4_f32_to_bf16_rne(qv);
+            if (do_kv && n0 + lane < N_kv) {
                 const float kv = v4_fwht16_lane(slm_k[lane], lane) * V4_INV_SQRT16 * (float)Svh_k[n0 + lane];
                 const float vv = v4_fwht16_lane(slm_v[lane], lane) * V4_INV_SQRT16 * (float)Svh_v[n0 + lane];
                 Out_k[n0 + lane] = v4_f32_to_bf16_rne(kv);
@@ -986,8 +1003,8 @@ __kernel void kroq_triple_dec_qkv(
             }
         }
     } else if (lane == 0) {
-        Out_q[row] = v4_f32_to_bf16_rne(q_dot * (float)Svh_q[row]);
-        if (do_kv) {
+        if (live_row) Out_q[row] = v4_f32_to_bf16_rne(q_dot * (float)Svh_q[row]);
+        if (live_kv) {
             Out_k[row] = v4_f32_to_bf16_rne(k_dot * (float)Svh_k[row]);
             Out_v[row] = v4_f32_to_bf16_rne(v_dot * (float)Svh_v[row]);
         }
@@ -1043,16 +1060,19 @@ __kernel void kroq_rmsnorm_had16_fuse(
     float local_amax = 0.0f;
     for (int k_blk = sg * 16; k_blk < K; k_blk += 128) {
         const int idx = k_blk + lane;
-        float v = v4_bf16_to_f32(xr[idx]) * inv_rms * v4_bf16_to_f32(NormW_bf16[idx]);
-        if (suh_mode == 1) {
-            const uint bit = (uint)((Suh_bit1[idx >> 3] >> (idx & 7)) & 1u);
-            v = select(v, -v, bit != 0u);
-        } else if (suh_mode == 2) {
-            v *= (float)Suh_f16[idx];
+        float v = 0.0f;
+        if (idx < K) {
+            v = v4_bf16_to_f32(xr[idx]) * inv_rms * v4_bf16_to_f32(NormW_bf16[idx]);
+            if (suh_mode == 1) {
+                const uint bit = (uint)((Suh_bit1[idx >> 3] >> (idx & 7)) & 1u);
+                v = select(v, -v, bit != 0u);
+            } else if (suh_mode == 2) {
+                v *= (float)Suh_f16[idx];
+            }
         }
         const float h = v4_fwht16_lane(v, lane) * V4_INV_SQRT16;
-        yr[idx] = (half)h;
-        if (emit_a8) local_amax = fmax(local_amax, fabs(h));
+        if (idx < K) yr[idx] = (half)h;
+        if (emit_a8 && idx < K) local_amax = fmax(local_amax, fabs(h));
     }
 
     if (emit_a8) {
@@ -1096,7 +1116,7 @@ inline float8 v4_load_f8_bounded(__global const float *ptr, const int avail) {
         (6 < avail) ? ptr[6] : 0.0f, (7 < avail) ? ptr[7] : 0.0f);
 }
 
-#ifndef V4_CPU_DPAS_REF
+#ifndef KROQ_PORTABLE_CPU
 // Xe2 hardware path (367 TOPS INT8 DPAS, 0 B SLM, 0 barriers, 0 B spill!)
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(64, 1, 1)))
 __kernel void kroq_xmx_m16_i8_verify(
@@ -1116,7 +1136,7 @@ __kernel void kroq_xmx_m16_i8_verify(
     if (rm0 >= M || n0 >= N) return;
 
     const int col    = n0 + lane;
-    const int n_tile = K >> 8;
+    const int n_tile = (K > 0) ? (K >> 8) : 0;
     const bool has_m1 = (rm0 + 8 < M);
     __global const uint *wt = W_t16 + (size_t)(n0 >> 4) * (size_t)n_tile * 512u;
 
@@ -1180,19 +1200,19 @@ __kernel void kroq_xmx_m16_i8_verify(
         }
     }
 
-    const float sc_w = V4_SCALE_3600_F32 * (float)Svh[col];
+    const float sc_w = (col < N) ? (V4_SCALE_3600_F32 * (float)Svh[col]) : 0.0f;
     const float8 sa0 = v4_load_f8_bounded(A_sc + rm0, M - rm0);
     const float8 f0  = convert_float8(c0) * (sa0 * sc_w);
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        if (rm0 + r < M) C_bf16[(size_t)(rm0 + r) * (size_t)N + (size_t)col] = v4_f32_to_bf16_rne(f0[r]);
+        if (rm0 + r < M && col < N) C_bf16[(size_t)(rm0 + r) * (size_t)N + (size_t)col] = v4_f32_to_bf16_rne(f0[r]);
     }
     if (has_m1) {
         const float8 sa1 = v4_load_f8_bounded(A_sc + rm0 + 8, M - (rm0 + 8));
         const float8 f1  = convert_float8(c1) * (sa1 * sc_w);
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            if (rm0 + 8 + r < M) C_bf16[(size_t)(rm0 + 8 + r) * (size_t)N + (size_t)col] = v4_f32_to_bf16_rne(f1[r]);
+            if (rm0 + 8 + r < M && col < N) C_bf16[(size_t)(rm0 + 8 + r) * (size_t)N + (size_t)col] = v4_f32_to_bf16_rne(f1[r]);
         }
     }
 }
@@ -1216,7 +1236,7 @@ __kernel void kroq_xmx_m16_i8_verify_k2(
     if (rm0 >= M || n0 >= N) return;
 
     const int col    = n0 + lane;
-    const int n_tile = K >> 8;
+    const int n_tile = (K > 0) ? (K >> 8) : 0;
     const bool has_m1 = (rm0 + 8 < M);
     __global const uint *wt = W_t16 + (size_t)(n0 >> 4) * (size_t)n_tile * 256u;
 
@@ -1272,19 +1292,19 @@ __kernel void kroq_xmx_m16_i8_verify_k2(
         }
     }
 
-    const float sc_w = V4_SCALE_3600_F32 * (float)Svh[col];
+    const float sc_w = (col < N) ? (V4_SCALE_3600_F32 * (float)Svh[col]) : 0.0f;
     const float8 sa0 = v4_load_f8_bounded(A_sc + rm0, M - rm0);
     const float8 f0  = convert_float8(c0) * (sa0 * sc_w);
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        if (rm0 + r < M) C_bf16[(size_t)(rm0 + r) * (size_t)N + (size_t)col] = v4_f32_to_bf16_rne(f0[r]);
+        if (rm0 + r < M && col < N) C_bf16[(size_t)(rm0 + r) * (size_t)N + (size_t)col] = v4_f32_to_bf16_rne(f0[r]);
     }
     if (has_m1) {
         const float8 sa1 = v4_load_f8_bounded(A_sc + rm0 + 8, M - (rm0 + 8));
         const float8 f1  = convert_float8(c1) * (sa1 * sc_w);
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            if (rm0 + 8 + r < M) C_bf16[(size_t)(rm0 + 8 + r) * (size_t)N + (size_t)col] = v4_f32_to_bf16_rne(f1[r]);
+            if (rm0 + 8 + r < M && col < N) C_bf16[(size_t)(rm0 + 8 + r) * (size_t)N + (size_t)col] = v4_f32_to_bf16_rne(f1[r]);
         }
     }
 }
@@ -1305,7 +1325,7 @@ __kernel void kroq_xmx_m16_i8_verify_ref(
     const int rm0  = (int)get_group_id(1) * 16;
     if (rm0 >= M || n0 >= N) return;
     const int col    = n0 + lane;
-    const int n_tile = K >> 8;
+    const int n_tile = (K > 0) ? (K >> 8) : 0;
     __global const uint *wt = W_t16 + (size_t)(n0 >> 4) * (size_t)n_tile * 512u;
 
     int acc[16];
@@ -1341,9 +1361,9 @@ __kernel void kroq_xmx_m16_i8_verify_ref(
             }
         }
     }
-    const float sc_w = V4_SCALE_3600_F32 * (float)Svh[col];
+    const float sc_w = (col < N) ? (V4_SCALE_3600_F32 * (float)Svh[col]) : 0.0f;
     for (int r = 0; r < 16; ++r) {
-        if (rm0 + r < M) {
+        if (rm0 + r < M && col < N) {
             C_bf16[(size_t)(rm0 + r) * (size_t)N + (size_t)col] =
                 v4_f32_to_bf16_rne((float)acc[r] * (A_sc[rm0 + r] * sc_w));
         }

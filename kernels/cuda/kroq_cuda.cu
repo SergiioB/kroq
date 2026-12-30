@@ -233,6 +233,82 @@ __device__ __forceinline__ float kroq_warp_fwht16_f32(float x, int lane) {
     return x * KROQ_INV_SQRT16;
 }
 
+// Alignment-safe scalar reconstruct of a little-endian uint32 from uint16 words.
+__device__ __forceinline__ uint32_t kroq_load_u32_from_u16(const uint16_t* p, int u32_idx, int aligned4) {
+    if (aligned4) {
+        return reinterpret_cast<const uint32_t*>(p)[u32_idx];
+    }
+    const uint32_t lo = (uint32_t)p[u32_idx * 2];
+    const uint32_t hi = (uint32_t)p[u32_idx * 2 + 1];
+    return lo | (hi << 16);
+}
+
+__device__ __forceinline__ int kroq_ptr_aligned(const void* p, unsigned align) {
+    return ((reinterpret_cast<uintptr_t>(p) & (uintptr_t)(align - 1u)) == 0u) ? 1 : 0;
+}
+
+__device__ __forceinline__ float4 kroq_load_f4_bounded(const float* x, int k, int K, int aligned16) {
+    if (aligned16 && (k + 3) < K) {
+        return reinterpret_cast<const float4*>(x)[k >> 2];
+    }
+    float4 v;
+    v.x = (k + 0 < K) ? x[k + 0] : 0.0f;
+    v.y = (k + 1 < K) ? x[k + 1] : 0.0f;
+    v.z = (k + 2 < K) ? x[k + 2] : 0.0f;
+    v.w = (k + 3 < K) ? x[k + 3] : 0.0f;
+    return v;
+}
+
+__device__ __forceinline__ uint2 kroq_load_u2_i8_bounded(const int8_t* x, int k, int K, int aligned8) {
+    if (aligned8 && (k + 7) < K) {
+        return *reinterpret_cast<const uint2*>(x + k);
+    }
+    uint2 v = make_uint2(0u, 0u);
+    uint8_t* b = reinterpret_cast<uint8_t*>(&v);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        b[i] = (k + i < K) ? (uint8_t)x[k + i] : 0u;
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint4 kroq_load_u4_i8_bounded(const int8_t* x, int k, int K, int aligned16) {
+    if (aligned16 && (k + 15) < K) {
+        return *reinterpret_cast<const uint4*>(x + k);
+    }
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    uint8_t* b = reinterpret_cast<uint8_t*>(&v);
+    #pragma unroll
+    for (int i = 0; i < 16; i++) {
+        b[i] = (k + i < K) ? (uint8_t)x[k + i] : 0u;
+    }
+    return v;
+}
+
+// In-place SMEM FWHT matching kroq_fwht_inplace_f32 (orthonormal scale applied last).
+// Must be called by every thread in the block (uses __syncthreads).
+__device__ __forceinline__ void kroq_smem_fwht_inplace(float* s, int n, float scale, int tid, int nthreads) {
+    for (int len = 1; len < n; len <<= 1) {
+        const int step = len << 1;
+        const int n_pairs = n >> 1;
+        for (int p = tid; p < n_pairs; p += nthreads) {
+            const int grp = p / len;
+            const int j = p - grp * len;
+            const int a = grp * step + j;
+            const int b = a + len;
+            const float u = s[a];
+            const float v = s[b];
+            s[a] = u + v;
+            s[b] = u - v;
+        }
+        __syncthreads();
+    }
+    for (int i = tid; i < n; i += nthreads) {
+        s[i] *= scale;
+    }
+    __syncthreads();
+}
+
 // =========================================================================
 // Branch-Free Compile-Time Canonical Bit Extractors (MSB-first circular ring)
 // =========================================================================
@@ -378,6 +454,28 @@ __device__ __forceinline__ void kroq_warp_fetch_raw(
     }
 }
 
+template <int RUNG>
+__device__ __forceinline__ void kroq_warp_fetch_raw_u16(
+    const uint16_t* __restrict__ tw16, int lane, int aligned4, uint32_t& w_lo, uint32_t& w_hi
+) {
+    if constexpr (RUNG == 20) {
+        w_lo = (lane < 16) ? kroq_be16(kroq_load_u32_from_u16(tw16, lane, aligned4)) : 0u;
+        w_hi = 0u;
+    } else if constexpr (RUNG == 30) {
+        w_lo = (lane < 24) ? kroq_be16(kroq_load_u32_from_u16(tw16, lane, aligned4)) : 0u;
+        w_hi = 0u;
+    } else if constexpr (RUNG == 35) {
+        w_lo = (lane < 28) ? kroq_be16(kroq_load_u32_from_u16(tw16, lane, aligned4)) : 0u;
+        w_hi = 0u;
+    } else if constexpr (RUNG == 40) {
+        w_lo = kroq_be16(kroq_load_u32_from_u16(tw16, lane, aligned4));
+        w_hi = 0u;
+    } else if constexpr (RUNG == 50) {
+        w_lo = kroq_be16(kroq_load_u32_from_u16(tw16, lane, aligned4));
+        w_hi = (lane < 8) ? kroq_be16(kroq_load_u32_from_u16(tw16, 32 + lane, aligned4)) : 0u;
+    }
+}
+
 template <int RUNG, int B_BITS>
 __device__ __forceinline__ void kroq_warp_shfl_extract8(
     uint32_t w_lo, uint32_t w_hi, int lane, uint32_t s[8]
@@ -468,13 +566,14 @@ __device__ __forceinline__ uint4 kroq_load16_3600_i8(
         return make_uint4(q[0], q[1], q[2], q[3]);
     } else {
         constexpr int U32_T = kroq_rung_u32_per_tile<RUNG>();
-        const uint32_t* tw32 = reinterpret_cast<const uint32_t*>(packed_w)
-                             + ((size_t)gn * (size_t)n_tiles + (size_t)ti) * (size_t)U32_T;
+        const uint16_t* tw16 = packed_w
+                             + ((size_t)gn * (size_t)n_tiles + (size_t)ti) * (size_t)U32_T * 2u;
+        const int aligned4 = kroq_ptr_aligned(tw16, 4u);
         uint32_t s0[8], s1[8];
         if constexpr (RUNG == 20) {
             int wi0 = sub_k >> 4; // 0..15
-            uint32_t wm1 = kroq_be16(tw32[(wi0 - 1) & 15]);
-            uint32_t w0  = kroq_be16(tw32[wi0]);
+            uint32_t wm1 = kroq_be16(kroq_load_u32_from_u16(tw16, (wi0 - 1) & 15, aligned4));
+            uint32_t w0  = kroq_be16(kroq_load_u32_from_u16(tw16, wi0, aligned4));
             kroq_extract8_canon<20, B_BITS>(wm1, w0, 0u, s0);
             kroq_extract8_canon<20, B_BITS>(__funnelshift_l(w0, wm1, 16u), w0 << 16, 0u, s1);
         } else if constexpr (RUNG == 30) {
@@ -483,9 +582,9 @@ __device__ __forceinline__ uint4 kroq_load16_3600_i8(
             uint32_t off = (uint32_t)(sb & 31); // 0 or 16
             int i_m1 = (wi0 == 0) ? 23 : (wi0 - 1);
             int i_p1 = (wi0 == 23) ? 0 : (wi0 + 1);
-            uint32_t wm1 = kroq_be16(tw32[i_m1]);
-            uint32_t w0  = kroq_be16(tw32[wi0]);
-            uint32_t w1  = kroq_be16(tw32[i_p1]);
+            uint32_t wm1 = kroq_be16(kroq_load_u32_from_u16(tw16, i_m1, aligned4));
+            uint32_t w0  = kroq_be16(kroq_load_u32_from_u16(tw16, wi0, aligned4));
+            uint32_t w1  = kroq_be16(kroq_load_u32_from_u16(tw16, i_p1, aligned4));
             uint32_t P   = __funnelshift_l(w0, wm1, off);
             uint32_t Q0  = __funnelshift_l(w1, w0, off);
             uint32_t Q1  = w1 << off;
@@ -498,10 +597,10 @@ __device__ __forceinline__ uint4 kroq_load16_3600_i8(
             int i_m1 = (wi0 == 0) ? 27 : (wi0 - 1);
             int i_p1 = (wi0 + 1 >= 28) ? (wi0 + 1 - 28) : (wi0 + 1);
             int i_p2 = (wi0 + 2 >= 28) ? (wi0 + 2 - 28) : (wi0 + 2);
-            uint32_t wm1 = kroq_be16(tw32[i_m1]);
-            uint32_t w0  = kroq_be16(tw32[wi0]);
-            uint32_t w1  = kroq_be16(tw32[i_p1]);
-            uint32_t w2  = kroq_be16(tw32[i_p2]);
+            uint32_t wm1 = kroq_be16(kroq_load_u32_from_u16(tw16, i_m1, aligned4));
+            uint32_t w0  = kroq_be16(kroq_load_u32_from_u16(tw16, wi0, aligned4));
+            uint32_t w1  = kroq_be16(kroq_load_u32_from_u16(tw16, i_p1, aligned4));
+            uint32_t w2  = kroq_be16(kroq_load_u32_from_u16(tw16, i_p2, aligned4));
             uint32_t P   = __funnelshift_l(w0, wm1, off);
             uint32_t Q0  = __funnelshift_l(w1, w0, off);
             uint32_t Q1  = __funnelshift_l(w2, w1, off);
@@ -509,9 +608,9 @@ __device__ __forceinline__ uint4 kroq_load16_3600_i8(
             kroq_extract8_canon<35, B_BITS>(__funnelshift_l(Q0, P, 28u), __funnelshift_l(Q1, Q0, 28u), 0u, s1);
         } else if constexpr (RUNG == 40) {
             int wi0 = sub_k >> 3; // even 0..30
-            uint32_t wm1 = kroq_be16(tw32[(wi0 - 1) & 31]);
-            uint32_t w0  = kroq_be16(tw32[wi0]);
-            uint32_t w1  = kroq_be16(tw32[wi0 + 1]);
+            uint32_t wm1 = kroq_be16(kroq_load_u32_from_u16(tw16, (wi0 - 1) & 31, aligned4));
+            uint32_t w0  = kroq_be16(kroq_load_u32_from_u16(tw16, wi0, aligned4));
+            uint32_t w1  = kroq_be16(kroq_load_u32_from_u16(tw16, wi0 + 1, aligned4));
             kroq_extract8_canon<40, B_BITS>(wm1, w0, 0u, s0);
             kroq_extract8_canon<40, B_BITS>(w0, w1, 0u, s1);
         } else if constexpr (RUNG == 50) {
@@ -519,10 +618,10 @@ __device__ __forceinline__ uint4 kroq_load16_3600_i8(
             int wi0 = sb >> 5;
             uint32_t off = (uint32_t)(sb & 31); // 0 or 16
             int i_m1 = (wi0 == 0) ? 39 : (wi0 - 1);
-            uint32_t wm1 = kroq_be16(tw32[i_m1]);
-            uint32_t w0  = kroq_be16(tw32[wi0]);
-            uint32_t w1  = kroq_be16(tw32[wi0 + 1]);
-            uint32_t w2  = kroq_be16(tw32[wi0 + 2]);
+            uint32_t wm1 = kroq_be16(kroq_load_u32_from_u16(tw16, i_m1, aligned4));
+            uint32_t w0  = kroq_be16(kroq_load_u32_from_u16(tw16, wi0, aligned4));
+            uint32_t w1  = kroq_be16(kroq_load_u32_from_u16(tw16, wi0 + 1, aligned4));
+            uint32_t w2  = kroq_be16(kroq_load_u32_from_u16(tw16, wi0 + 2, aligned4));
             uint32_t P   = __funnelshift_l(w0, wm1, off);
             uint32_t Q0  = __funnelshift_l(w1, w0, off);
             uint32_t Q1  = __funnelshift_l(w2, w1, off);
@@ -650,9 +749,9 @@ __global__ void kroq_unpack_verify_specialized_kernel(
     int lane = (int)threadIdx.x;
     if (lane >= 32) return;
     constexpr int U32_T = kroq_rung_u32_per_tile<RUNG>();
-    const uint32_t* tw32 = reinterpret_cast<const uint32_t*>(packed_in) + (size_t)tile * (size_t)U32_T;
+    const uint16_t* tw16 = packed_in + (size_t)tile * (size_t)U32_T * 2u;
     uint32_t w_lo, w_hi, st[8];
-    kroq_warp_fetch_raw<RUNG>(tw32, lane, w_lo, w_hi);
+    kroq_warp_fetch_raw_u16<RUNG>(tw16, lane, kroq_ptr_aligned(tw16, 4u), w_lo, w_hi);
     kroq_warp_shfl_extract8<RUNG, B_BITS>(w_lo, w_hi, lane, st);
     #pragma unroll
     for (int k = 0; k < 8; k++) {
@@ -663,16 +762,38 @@ __global__ void kroq_unpack_verify_specialized_kernel(
     __half2 c45 = kroq_pair_cubic02_h2_premasked(st[4], st[5]);
     __half2 c67 = kroq_pair_cubic02_h2_premasked(st[6], st[7]);
     uint32_t f_idx = (uint32_t)((size_t)tile * 128u + (size_t)lane * 4u);
-    reinterpret_cast<uint32_t*>(f16_out)[f_idx + 0u] = kroq_h2_to_u32(c01);
-    reinterpret_cast<uint32_t*>(f16_out)[f_idx + 1u] = kroq_h2_to_u32(c23);
-    reinterpret_cast<uint32_t*>(f16_out)[f_idx + 2u] = kroq_h2_to_u32(c45);
-    reinterpret_cast<uint32_t*>(f16_out)[f_idx + 3u] = kroq_h2_to_u32(c67);
+    const uint32_t fpack[4] = {
+        kroq_h2_to_u32(c01), kroq_h2_to_u32(c23), kroq_h2_to_u32(c45), kroq_h2_to_u32(c67)
+    };
+    if (kroq_ptr_aligned(f16_out, 4u)) {
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            reinterpret_cast<uint32_t*>(f16_out)[f_idx + (uint32_t)i] = fpack[i];
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            f16_out[(size_t)f_idx * 2u + (size_t)i * 2u + 0u] = (uint16_t)(fpack[i] & 0xFFFFu);
+            f16_out[(size_t)f_idx * 2u + (size_t)i * 2u + 1u] = (uint16_t)(fpack[i] >> 16);
+        }
+    }
 
     uint32_t q0 = kroq_quad_3600_i8x4_premasked(st[0], st[1], st[2], st[3]);
     uint32_t q1 = kroq_quad_3600_i8x4_premasked(st[4], st[5], st[6], st[7]);
     uint32_t i_idx = (uint32_t)((size_t)tile * 64u + (size_t)lane * 2u);
-    reinterpret_cast<uint32_t*>(i8_out)[i_idx + 0u] = q0;
-    reinterpret_cast<uint32_t*>(i8_out)[i_idx + 1u] = q1;
+    if (kroq_ptr_aligned(i8_out, 4u)) {
+        reinterpret_cast<uint32_t*>(i8_out)[i_idx + 0u] = q0;
+        reinterpret_cast<uint32_t*>(i8_out)[i_idx + 1u] = q1;
+    } else {
+        i8_out[(size_t)tile * 256u + (size_t)lane * 8u + 0u] = (int8_t)(q0 & 0xFFu);
+        i8_out[(size_t)tile * 256u + (size_t)lane * 8u + 1u] = (int8_t)((q0 >> 8) & 0xFFu);
+        i8_out[(size_t)tile * 256u + (size_t)lane * 8u + 2u] = (int8_t)((q0 >> 16) & 0xFFu);
+        i8_out[(size_t)tile * 256u + (size_t)lane * 8u + 3u] = (int8_t)((q0 >> 24) & 0xFFu);
+        i8_out[(size_t)tile * 256u + (size_t)lane * 8u + 4u] = (int8_t)(q1 & 0xFFu);
+        i8_out[(size_t)tile * 256u + (size_t)lane * 8u + 5u] = (int8_t)((q1 >> 8) & 0xFFu);
+        i8_out[(size_t)tile * 256u + (size_t)lane * 8u + 6u] = (int8_t)((q1 >> 16) & 0xFFu);
+        i8_out[(size_t)tile * 256u + (size_t)lane * 8u + 7u] = (int8_t)((q1 >> 24) & 0xFFu);
+    }
 }
 
 // =========================================================================
@@ -684,7 +805,8 @@ __global__ void kroq_unpack_verify_specialized_kernel(
 //       4 KB SMEM LUT indexed by bsum in [0..1020]
 //   Launch:
 //     blockDim = WARPS_PER_BLOCK * 32
-//     gridDim  = ceil(N / (WARPS_PER_BLOCK * ROWS_PER_WARP))
+//     gridDim  = ceil(N / (WARPS_PER_BLOCK * ROWS_PER_WARP))  [identity / H_16]
+//     H_128:    gridDim  = ceil(N / 128)  (kernel gathers 128 consecutive rows)
 // =========================================================================
 template <int WARPS_PER_BLOCK, int ROWS_PER_WARP, int RUNG, int B_BITS, int USE_3600_I8, int USE_SMEM_LUT>
 __global__ void kroq_decode_m1_opt(
@@ -699,142 +821,169 @@ __global__ void kroq_decode_m1_opt(
     static_assert(RUNG != 0, "kroq_decode_m1_opt requires specialized RUNG");
     static_assert(!(USE_SMEM_LUT && (B_BITS != 16 || USE_3600_I8 != 0)),
                   "USE_SMEM_LUT only supported for B=16 FP16 cubic02");
+    static_assert(WARPS_PER_BLOCK == 16 || WARPS_PER_BLOCK == 32,
+                  "H_16 requires WARPS_PER_BLOCK == 16 or 32");
 
     constexpr int U32_T = kroq_rung_u32_per_tile<RUNG>();
+    constexpr int ROWS_PER_BLOCK = WARPS_PER_BLOCK * ROWS_PER_WARP;
+    constexpr int HAD_SMEM = (ROWS_PER_BLOCK > 128) ? ROWS_PER_BLOCK : 128;
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wid  = tid >> 5;
-    const int n_tiles = K >> 8;
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
+    const int aligned_w = kroq_ptr_aligned(packed_w, 4u);
+    const int aligned_x = kroq_ptr_aligned(x_in, 16u);
+    const int nthreads = WARPS_PER_BLOCK * 32;
 
     __shared__ float s_lut[USE_SMEM_LUT ? 1024 : 1];
+    __shared__ float s_had[HAD_SMEM];
     if constexpr (USE_SMEM_LUT) {
         kroq_init_smem_cubic02_f32_lut(s_lut, tid, WARPS_PER_BLOCK * 32);
         __syncthreads();
     }
 
-    int rows[ROWS_PER_WARP];
-    const uint32_t* row_ptrs[ROWS_PER_WARP];
-    float acc0[ROWS_PER_WARP], acc1[ROWS_PER_WARP];
-    #pragma unroll
-    for (int r = 0; r < ROWS_PER_WARP; r++) {
-        rows[r] = (int)blockIdx.x * (WARPS_PER_BLOCK * ROWS_PER_WARP) + r * WARPS_PER_BLOCK + wid;
-        row_ptrs[r] = reinterpret_cast<const uint32_t*>(packed_w)
-                    + (size_t)(rows[r] < N ? rows[r] : 0) * (size_t)n_tiles * (size_t)U32_T;
-        acc0[r] = 0.0f;
-        acc1[r] = 0.0f;
+    const int h128 = (h_out_mode == KROQ_HMODE_H128);
+    const int row_span = h128 ? 128 : ROWS_PER_BLOCK;
+    const int n0 = (int)blockIdx.x * row_span;
+    if (n0 >= N) return;
+
+    const int store_smem = (h_out_mode == KROQ_HMODE_H16 || h_out_mode == KROQ_HMODE_H128) ? 1 : 0;
+    if (store_smem) {
+        for (int i = tid; i < HAD_SMEM; i += nthreads) s_had[i] = 0.0f;
+        __syncthreads();
     }
 
-    const float4* x4_base = reinterpret_cast<const float4*>(x_in);
-
-    // Software-pipelined weight prefetch across tiles
-    uint32_t w_lo[ROWS_PER_WARP], w_hi[ROWS_PER_WARP];
-    if (n_tiles > 0) {
+    for (int base = 0; base < row_span; base += ROWS_PER_BLOCK) {
+        const int base_row = n0 + base;
+        int rows[ROWS_PER_WARP];
+        const uint16_t* row_ptrs[ROWS_PER_WARP];
+        float acc0[ROWS_PER_WARP], acc1[ROWS_PER_WARP];
         #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; r++) {
-            if (rows[r] < N) kroq_warp_fetch_raw<RUNG>(row_ptrs[r], lane, w_lo[r], w_hi[r]);
-            else { w_lo[r] = 0u; w_hi[r] = 0u; }
+            rows[r] = base_row + r * WARPS_PER_BLOCK + wid;
+            const int live = (rows[r] >= 0 && rows[r] < N && rows[r] < n0 + row_span);
+            const int safe_row = live ? rows[r] : 0;
+            row_ptrs[r] = packed_w + (size_t)safe_row * (size_t)n_tiles * (size_t)U32_T * 2u;
+            acc0[r] = 0.0f;
+            acc1[r] = 0.0f;
         }
-    }
 
-    for (int ti = 0; ti < n_tiles; ti++) {
-        const size_t x_off4 = (size_t)ti * 64u + (size_t)lane * 2u;
-        float4 xv0 = x4_base[x_off4 + 0u];
-        float4 xv1 = x4_base[x_off4 + 1u];
-
-        uint32_t next_lo[ROWS_PER_WARP], next_hi[ROWS_PER_WARP];
-        if (ti + 1 < n_tiles) {
-            const size_t w_off = (size_t)(ti + 1) * (size_t)U32_T;
+        uint32_t w_lo[ROWS_PER_WARP], w_hi[ROWS_PER_WARP];
+        if (n_tiles > 0) {
             #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; r++) {
-                if (rows[r] < N) kroq_warp_fetch_raw<RUNG>(row_ptrs[r] + w_off, lane, next_lo[r], next_hi[r]);
-                else { next_lo[r] = 0u; next_hi[r] = 0u; }
+                const int live = (rows[r] >= 0 && rows[r] < N && rows[r] < n0 + row_span);
+                if (live) kroq_warp_fetch_raw_u16<RUNG>(row_ptrs[r], lane, aligned_w, w_lo[r], w_hi[r]);
+                else { w_lo[r] = 0u; w_hi[r] = 0u; }
+            }
+        }
+
+        for (int ti = 0; ti < n_tiles; ti++) {
+            const int k0 = ti * 256 + lane * 8;
+            float4 xv0 = kroq_load_f4_bounded(x_in, k0 + 0, K, aligned_x);
+            float4 xv1 = kroq_load_f4_bounded(x_in, k0 + 4, K, aligned_x);
+
+            uint32_t next_lo[ROWS_PER_WARP], next_hi[ROWS_PER_WARP];
+            if (ti + 1 < n_tiles) {
+                const size_t w_off = (size_t)(ti + 1) * (size_t)U32_T * 2u;
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; r++) {
+                    const int live = (rows[r] >= 0 && rows[r] < N && rows[r] < n0 + row_span);
+                    if (live) kroq_warp_fetch_raw_u16<RUNG>(row_ptrs[r] + w_off, lane, aligned_w, next_lo[r], next_hi[r]);
+                    else { next_lo[r] = 0u; next_hi[r] = 0u; }
+                }
+            }
+
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; r++) {
+                uint32_t s[8];
+                kroq_warp_shfl_extract8<RUNG, B_BITS>(w_lo[r], w_hi[r], lane, s);
+                if constexpr (USE_3600_I8) {
+                    uint32_t q0 = kroq_quad_3600_i8x4_premasked(s[0], s[1], s[2], s[3]);
+                    uint32_t q1 = kroq_quad_3600_i8x4_premasked(s[4], s[5], s[6], s[7]);
+                    float t0 = (float)(int8_t)(q0 & 0xFFu)         * xv0.x;
+                    t0 = fmaf((float)(int8_t)((q0 >>  8) & 0xFFu), xv0.y, t0);
+                    t0 = fmaf((float)(int8_t)((q0 >> 16) & 0xFFu), xv0.z, t0);
+                    t0 = fmaf((float)(int8_t)((q0 >> 24) & 0xFFu), xv0.w, t0);
+                    float t1 = (float)(int8_t)(q1 & 0xFFu)         * xv1.x;
+                    t1 = fmaf((float)(int8_t)((q1 >>  8) & 0xFFu), xv1.y, t1);
+                    t1 = fmaf((float)(int8_t)((q1 >> 16) & 0xFFu), xv1.z, t1);
+                    t1 = fmaf((float)(int8_t)((q1 >> 24) & 0xFFu), xv1.w, t1);
+                    acc0[r] = fmaf(t0, KROQ_SCALE_3600_F32, acc0[r]);
+                    acc1[r] = fmaf(t1, KROQ_SCALE_3600_F32, acc1[r]);
+                } else if constexpr (USE_SMEM_LUT) {
+                    float w0 = s_lut[kroq_bsum_raw(s[0])];
+                    float w1 = s_lut[kroq_bsum_raw(s[1])];
+                    float w2 = s_lut[kroq_bsum_raw(s[2])];
+                    float w3 = s_lut[kroq_bsum_raw(s[3])];
+                    float w4 = s_lut[kroq_bsum_raw(s[4])];
+                    float w5 = s_lut[kroq_bsum_raw(s[5])];
+                    float w6 = s_lut[kroq_bsum_raw(s[6])];
+                    float w7 = s_lut[kroq_bsum_raw(s[7])];
+                    acc0[r] = fmaf(w0, xv0.x, acc0[r]);
+                    acc1[r] = fmaf(w1, xv0.y, acc1[r]);
+                    acc0[r] = fmaf(w2, xv0.z, acc0[r]);
+                    acc1[r] = fmaf(w3, xv0.w, acc1[r]);
+                    acc0[r] = fmaf(w4, xv1.x, acc0[r]);
+                    acc1[r] = fmaf(w5, xv1.y, acc1[r]);
+                    acc0[r] = fmaf(w6, xv1.z, acc0[r]);
+                    acc1[r] = fmaf(w7, xv1.w, acc1[r]);
+                } else {
+                    float2 f01 = __half22float2(kroq_pair_cubic02_h2_premasked(s[0], s[1]));
+                    float2 f23 = __half22float2(kroq_pair_cubic02_h2_premasked(s[2], s[3]));
+                    float2 f45 = __half22float2(kroq_pair_cubic02_h2_premasked(s[4], s[5]));
+                    float2 f67 = __half22float2(kroq_pair_cubic02_h2_premasked(s[6], s[7]));
+                    acc0[r] = fmaf(f01.x, xv0.x, acc0[r]);
+                    acc1[r] = fmaf(f01.y, xv0.y, acc1[r]);
+                    acc0[r] = fmaf(f23.x, xv0.z, acc0[r]);
+                    acc1[r] = fmaf(f23.y, xv0.w, acc1[r]);
+                    acc0[r] = fmaf(f45.x, xv1.x, acc0[r]);
+                    acc1[r] = fmaf(f45.y, xv1.y, acc1[r]);
+                    acc0[r] = fmaf(f67.x, xv1.z, acc0[r]);
+                    acc1[r] = fmaf(f67.y, xv1.w, acc1[r]);
+                }
+            }
+
+            if (ti + 1 < n_tiles) {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; r++) {
+                    w_lo[r] = next_lo[r];
+                    w_hi[r] = next_hi[r];
+                }
             }
         }
 
         #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; r++) {
-            uint32_t s[8];
-            kroq_warp_shfl_extract8<RUNG, B_BITS>(w_lo[r], w_hi[r], lane, s);
-            if constexpr (USE_3600_I8) {
-                uint32_t q0 = kroq_quad_3600_i8x4_premasked(s[0], s[1], s[2], s[3]);
-                uint32_t q1 = kroq_quad_3600_i8x4_premasked(s[4], s[5], s[6], s[7]);
-                float t0 = (float)(int8_t)(q0 & 0xFFu)         * xv0.x;
-                t0 = fmaf((float)(int8_t)((q0 >>  8) & 0xFFu), xv0.y, t0);
-                t0 = fmaf((float)(int8_t)((q0 >> 16) & 0xFFu), xv0.z, t0);
-                t0 = fmaf((float)(int8_t)((q0 >> 24) & 0xFFu), xv0.w, t0);
-                float t1 = (float)(int8_t)(q1 & 0xFFu)         * xv1.x;
-                t1 = fmaf((float)(int8_t)((q1 >>  8) & 0xFFu), xv1.y, t1);
-                t1 = fmaf((float)(int8_t)((q1 >> 16) & 0xFFu), xv1.z, t1);
-                t1 = fmaf((float)(int8_t)((q1 >> 24) & 0xFFu), xv1.w, t1);
-                acc0[r] = fmaf(t0, KROQ_SCALE_3600_F32, acc0[r]);
-                acc1[r] = fmaf(t1, KROQ_SCALE_3600_F32, acc1[r]);
-            } else if constexpr (USE_SMEM_LUT) {
-                float w0 = s_lut[kroq_bsum_raw(s[0])];
-                float w1 = s_lut[kroq_bsum_raw(s[1])];
-                float w2 = s_lut[kroq_bsum_raw(s[2])];
-                float w3 = s_lut[kroq_bsum_raw(s[3])];
-                float w4 = s_lut[kroq_bsum_raw(s[4])];
-                float w5 = s_lut[kroq_bsum_raw(s[5])];
-                float w6 = s_lut[kroq_bsum_raw(s[6])];
-                float w7 = s_lut[kroq_bsum_raw(s[7])];
-                acc0[r] = fmaf(w0, xv0.x, acc0[r]);
-                acc1[r] = fmaf(w1, xv0.y, acc1[r]);
-                acc0[r] = fmaf(w2, xv0.z, acc0[r]);
-                acc1[r] = fmaf(w3, xv0.w, acc1[r]);
-                acc0[r] = fmaf(w4, xv1.x, acc0[r]);
-                acc1[r] = fmaf(w5, xv1.y, acc1[r]);
-                acc0[r] = fmaf(w6, xv1.z, acc0[r]);
-                acc1[r] = fmaf(w7, xv1.w, acc1[r]);
-            } else {
-                float2 f01 = __half22float2(kroq_pair_cubic02_h2_premasked(s[0], s[1]));
-                float2 f23 = __half22float2(kroq_pair_cubic02_h2_premasked(s[2], s[3]));
-                float2 f45 = __half22float2(kroq_pair_cubic02_h2_premasked(s[4], s[5]));
-                float2 f67 = __half22float2(kroq_pair_cubic02_h2_premasked(s[6], s[7]));
-                acc0[r] = fmaf(f01.x, xv0.x, acc0[r]);
-                acc1[r] = fmaf(f01.y, xv0.y, acc1[r]);
-                acc0[r] = fmaf(f23.x, xv0.z, acc0[r]);
-                acc1[r] = fmaf(f23.y, xv0.w, acc1[r]);
-                acc0[r] = fmaf(f45.x, xv1.x, acc0[r]);
-                acc1[r] = fmaf(f45.y, xv1.y, acc1[r]);
-                acc0[r] = fmaf(f67.x, xv1.z, acc0[r]);
-                acc1[r] = fmaf(f67.y, xv1.w, acc1[r]);
-            }
-        }
-
-        if (ti + 1 < n_tiles) {
-            #pragma unroll
-            for (int r = 0; r < ROWS_PER_WARP; r++) {
-                w_lo[r] = next_lo[r];
-                w_hi[r] = next_hi[r];
-            }
-        }
-    }
-
-    __shared__ float s_h16[WARPS_PER_BLOCK * ROWS_PER_WARP];
-    #pragma unroll
-    for (int r = 0; r < ROWS_PER_WARP; r++) {
-        float acc = kroq_warp_sum_f32(acc0[r] + acc1[r]);
-        if (h_out_mode == KROQ_HMODE_H16) {
-            if (lane == 0) s_h16[r * WARPS_PER_BLOCK + wid] = acc;
-        } else {
-            if (lane == 0 && rows[r] < N) {
+            float acc = kroq_warp_sum_f32(acc0[r] + acc1[r]);
+            const int live = (rows[r] >= 0 && rows[r] < N && rows[r] < n0 + row_span);
+            if (store_smem) {
+                if (lane == 0) {
+                    const int slot = rows[r] - n0;
+                    if (slot >= 0 && slot < HAD_SMEM) s_had[slot] = live ? acc : 0.0f;
+                }
+            } else if (lane == 0 && live) {
                 float sc = svh_f16 ? __half2float(__ushort_as_half(svh_f16[rows[r]])) : 1.0f;
                 y_out[rows[r]] = acc * sc;
             }
         }
+        if (store_smem) __syncthreads();
+        if (!store_smem) break;
     }
-    if (h_out_mode == KROQ_HMODE_H16) {
-        __syncthreads();
-        if (wid == 0) {
-            #pragma unroll
-            for (int r = 0; r < ROWS_PER_WARP; r++) {
-                float v = (lane < WARPS_PER_BLOCK) ? s_h16[r * WARPS_PER_BLOCK + lane] : 0.0f;
-                float h = kroq_warp_fwht16_f32(v, lane);
-                int out_row = (int)blockIdx.x * (WARPS_PER_BLOCK * ROWS_PER_WARP) + r * WARPS_PER_BLOCK + lane;
-                if (lane < WARPS_PER_BLOCK && out_row < N) {
-                    float sc = svh_f16 ? __half2float(__ushort_as_half(svh_f16[out_row])) : 1.0f;
-                    y_out[out_row] = h * sc;
-                }
+
+    if (store_smem) {
+        if (h_out_mode == KROQ_HMODE_H16) {
+            for (int g = 0; g < row_span; g += 16) {
+                kroq_smem_fwht_inplace(s_had + g, 16, KROQ_INV_SQRT16, tid, nthreads);
+            }
+        } else {
+            kroq_smem_fwht_inplace(s_had, 128, KROQ_INV_SQRT128, tid, nthreads);
+        }
+        for (int i = tid; i < row_span; i += nthreads) {
+            const int out_row = n0 + i;
+            if (out_row < N) {
+                float sc = svh_f16 ? __half2float(__ushort_as_half(svh_f16[out_row])) : 1.0f;
+                y_out[out_row] = s_had[i] * sc;
             }
         }
     }
@@ -855,88 +1004,118 @@ __global__ void kroq_decode_m1_w8a8(
     int K,
     int h_out_mode
 ) {
+    static_assert(WARPS_PER_BLOCK == 16 || WARPS_PER_BLOCK == 32,
+                  "H_16 requires WARPS_PER_BLOCK == 16 or 32");
     constexpr int U32_T = kroq_rung_u32_per_tile<RUNG>();
+    constexpr int ROWS_PER_BLOCK = WARPS_PER_BLOCK * ROWS_PER_WARP;
+    constexpr int HAD_SMEM = (ROWS_PER_BLOCK > 128) ? ROWS_PER_BLOCK : 128;
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wid  = tid >> 5;
-    const int n_tiles = K >> 8;
-
-    int rows[ROWS_PER_WARP];
-    const uint32_t* row_ptrs[ROWS_PER_WARP];
-    int32_t iacc[ROWS_PER_WARP];
-    #pragma unroll
-    for (int r = 0; r < ROWS_PER_WARP; r++) {
-        rows[r] = (int)blockIdx.x * (WARPS_PER_BLOCK * ROWS_PER_WARP) + r * WARPS_PER_BLOCK + wid;
-        row_ptrs[r] = reinterpret_cast<const uint32_t*>(packed_w)
-                    + (size_t)(rows[r] < N ? rows[r] : 0) * (size_t)n_tiles * (size_t)U32_T;
-        iacc[r] = 0;
-    }
-
-    const uint2* x_u2 = reinterpret_cast<const uint2*>(x_i8);
-    uint32_t w_lo[ROWS_PER_WARP], w_hi[ROWS_PER_WARP];
-    if (n_tiles > 0) {
-        #pragma unroll
-        for (int r = 0; r < ROWS_PER_WARP; r++) {
-            if (rows[r] < N) kroq_warp_fetch_raw<RUNG>(row_ptrs[r], lane, w_lo[r], w_hi[r]);
-            else { w_lo[r] = 0u; w_hi[r] = 0u; }
-        }
-    }
-
-    for (int ti = 0; ti < n_tiles; ti++) {
-        uint2 xv = x_u2[(size_t)ti * 32u + (size_t)lane];
-        uint32_t next_lo[ROWS_PER_WARP], next_hi[ROWS_PER_WARP];
-        if (ti + 1 < n_tiles) {
-            const size_t w_off = (size_t)(ti + 1) * (size_t)U32_T;
-            #pragma unroll
-            for (int r = 0; r < ROWS_PER_WARP; r++) {
-                if (rows[r] < N) kroq_warp_fetch_raw<RUNG>(row_ptrs[r] + w_off, lane, next_lo[r], next_hi[r]);
-                else { next_lo[r] = 0u; next_hi[r] = 0u; }
-            }
-        }
-        #pragma unroll
-        for (int r = 0; r < ROWS_PER_WARP; r++) {
-            uint32_t s[8];
-            kroq_warp_shfl_extract8<RUNG, B_BITS>(w_lo[r], w_hi[r], lane, s);
-            uint32_t q0 = kroq_quad_3600_i8x4_premasked(s[0], s[1], s[2], s[3]);
-            uint32_t q1 = kroq_quad_3600_i8x4_premasked(s[4], s[5], s[6], s[7]);
-            iacc[r] = kroq_dp4a_s8(xv.x, q0, iacc[r]);
-            iacc[r] = kroq_dp4a_s8(xv.y, q1, iacc[r]);
-        }
-        if (ti + 1 < n_tiles) {
-            #pragma unroll
-            for (int r = 0; r < ROWS_PER_WARP; r++) {
-                w_lo[r] = next_lo[r];
-                w_hi[r] = next_hi[r];
-            }
-        }
-    }
-
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
+    const int aligned_w = kroq_ptr_aligned(packed_w, 4u);
+    const int aligned_x = kroq_ptr_aligned(x_i8, 8u);
+    const int nthreads = WARPS_PER_BLOCK * 32;
     const float combined_scale = x_scale * KROQ_SCALE_3600_F32;
-    __shared__ float s_h16[WARPS_PER_BLOCK * ROWS_PER_WARP];
-    #pragma unroll
-    for (int r = 0; r < ROWS_PER_WARP; r++) {
-        float acc = (float)kroq_warp_sum_i32(iacc[r]) * combined_scale;
-        if (h_out_mode == KROQ_HMODE_H16) {
-            if (lane == 0) s_h16[r * WARPS_PER_BLOCK + wid] = acc;
-        } else {
-            if (lane == 0 && rows[r] < N) {
+
+    __shared__ float s_had[HAD_SMEM];
+    const int h128 = (h_out_mode == KROQ_HMODE_H128);
+    const int row_span = h128 ? 128 : ROWS_PER_BLOCK;
+    const int n0 = (int)blockIdx.x * row_span;
+    if (n0 >= N) return;
+
+    const int store_smem = (h_out_mode == KROQ_HMODE_H16 || h_out_mode == KROQ_HMODE_H128) ? 1 : 0;
+    if (store_smem) {
+        for (int i = tid; i < HAD_SMEM; i += nthreads) s_had[i] = 0.0f;
+        __syncthreads();
+    }
+
+    for (int base = 0; base < row_span; base += ROWS_PER_BLOCK) {
+        const int base_row = n0 + base;
+        int rows[ROWS_PER_WARP];
+        const uint16_t* row_ptrs[ROWS_PER_WARP];
+        int32_t iacc[ROWS_PER_WARP];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; r++) {
+            rows[r] = base_row + r * WARPS_PER_BLOCK + wid;
+            const int live = (rows[r] >= 0 && rows[r] < N && rows[r] < n0 + row_span);
+            const int safe_row = live ? rows[r] : 0;
+            row_ptrs[r] = packed_w + (size_t)safe_row * (size_t)n_tiles * (size_t)U32_T * 2u;
+            iacc[r] = 0;
+        }
+
+        uint32_t w_lo[ROWS_PER_WARP], w_hi[ROWS_PER_WARP];
+        if (n_tiles > 0) {
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; r++) {
+                const int live = (rows[r] >= 0 && rows[r] < N && rows[r] < n0 + row_span);
+                if (live) kroq_warp_fetch_raw_u16<RUNG>(row_ptrs[r], lane, aligned_w, w_lo[r], w_hi[r]);
+                else { w_lo[r] = 0u; w_hi[r] = 0u; }
+            }
+        }
+
+        for (int ti = 0; ti < n_tiles; ti++) {
+            const int k0 = ti * 256 + lane * 8;
+            uint2 xv = kroq_load_u2_i8_bounded(x_i8, k0, K, aligned_x);
+            uint32_t next_lo[ROWS_PER_WARP], next_hi[ROWS_PER_WARP];
+            if (ti + 1 < n_tiles) {
+                const size_t w_off = (size_t)(ti + 1) * (size_t)U32_T * 2u;
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; r++) {
+                    const int live = (rows[r] >= 0 && rows[r] < N && rows[r] < n0 + row_span);
+                    if (live) kroq_warp_fetch_raw_u16<RUNG>(row_ptrs[r] + w_off, lane, aligned_w, next_lo[r], next_hi[r]);
+                    else { next_lo[r] = 0u; next_hi[r] = 0u; }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; r++) {
+                uint32_t s[8];
+                kroq_warp_shfl_extract8<RUNG, B_BITS>(w_lo[r], w_hi[r], lane, s);
+                uint32_t q0 = kroq_quad_3600_i8x4_premasked(s[0], s[1], s[2], s[3]);
+                uint32_t q1 = kroq_quad_3600_i8x4_premasked(s[4], s[5], s[6], s[7]);
+                iacc[r] = kroq_dp4a_s8(xv.x, q0, iacc[r]);
+                iacc[r] = kroq_dp4a_s8(xv.y, q1, iacc[r]);
+            }
+            if (ti + 1 < n_tiles) {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; r++) {
+                    w_lo[r] = next_lo[r];
+                    w_hi[r] = next_hi[r];
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; r++) {
+            float acc = (float)kroq_warp_sum_i32(iacc[r]) * combined_scale;
+            const int live = (rows[r] >= 0 && rows[r] < N && rows[r] < n0 + row_span);
+            if (store_smem) {
+                if (lane == 0) {
+                    const int slot = rows[r] - n0;
+                    if (slot >= 0 && slot < HAD_SMEM) s_had[slot] = live ? acc : 0.0f;
+                }
+            } else if (lane == 0 && live) {
                 float sc = svh_f16 ? __half2float(__ushort_as_half(svh_f16[rows[r]])) : 1.0f;
                 y_out[rows[r]] = acc * sc;
             }
         }
+        if (store_smem) __syncthreads();
+        if (!store_smem) break;
     }
-    if (h_out_mode == KROQ_HMODE_H16) {
-        __syncthreads();
-        if (wid == 0) {
-            #pragma unroll
-            for (int r = 0; r < ROWS_PER_WARP; r++) {
-                float v = (lane < WARPS_PER_BLOCK) ? s_h16[r * WARPS_PER_BLOCK + lane] : 0.0f;
-                float h = kroq_warp_fwht16_f32(v, lane);
-                int out_row = (int)blockIdx.x * (WARPS_PER_BLOCK * ROWS_PER_WARP) + r * WARPS_PER_BLOCK + lane;
-                if (lane < WARPS_PER_BLOCK && out_row < N) {
-                    float sc = svh_f16 ? __half2float(__ushort_as_half(svh_f16[out_row])) : 1.0f;
-                    y_out[out_row] = h * sc;
-                }
+
+    if (store_smem) {
+        if (h_out_mode == KROQ_HMODE_H16) {
+            for (int g = 0; g < row_span; g += 16) {
+                kroq_smem_fwht_inplace(s_had + g, 16, KROQ_INV_SQRT16, tid, nthreads);
+            }
+        } else {
+            kroq_smem_fwht_inplace(s_had, 128, KROQ_INV_SQRT128, tid, nthreads);
+        }
+        for (int i = tid; i < row_span; i += nthreads) {
+            const int out_row = n0 + i;
+            if (out_row < N) {
+                float sc = svh_f16 ? __half2float(__ushort_as_half(svh_f16[out_row])) : 1.0f;
+                y_out[out_row] = s_had[i] * sc;
             }
         }
     }
@@ -962,33 +1141,36 @@ __global__ void kroq_decode_mrow_w8a8(
     const int m0    = (int)blockIdx.y * MR;
     if (row_n >= N || m0 >= M) return;
 
-    const int n_tiles = K >> 8;
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
     const int m_rem   = (M - m0 < MR) ? (M - m0) : MR;
-    const uint32_t* row_ptr = reinterpret_cast<const uint32_t*>(packed_w)
-                            + (size_t)row_n * (size_t)n_tiles * (size_t)U32_T;
+    const uint16_t* row_ptr = packed_w + (size_t)row_n * (size_t)n_tiles * (size_t)U32_T * 2u;
+    const int aligned_w = kroq_ptr_aligned(row_ptr, 4u);
 
     int32_t acc[MR];
     #pragma unroll
     for (int m = 0; m < MR; m++) acc[m] = 0;
 
-    uint32_t w_lo, w_hi;
-    kroq_warp_fetch_raw<RUNG>(row_ptr, lane, w_lo, w_hi);
+    uint32_t w_lo = 0u, w_hi = 0u;
+    if (n_tiles > 0) {
+        kroq_warp_fetch_raw_u16<RUNG>(row_ptr, lane, aligned_w, w_lo, w_hi);
+    }
 
     for (int ti = 0; ti < n_tiles; ti++) {
         uint32_t next_lo = 0u, next_hi = 0u;
         if (ti + 1 < n_tiles) {
-            kroq_warp_fetch_raw<RUNG>(row_ptr + (size_t)(ti + 1) * (size_t)U32_T, lane, next_lo, next_hi);
+            kroq_warp_fetch_raw_u16<RUNG>(row_ptr + (size_t)(ti + 1) * (size_t)U32_T * 2u, lane, aligned_w, next_lo, next_hi);
         }
         uint32_t s[8];
         kroq_warp_shfl_extract8<RUNG, B_BITS>(w_lo, w_hi, lane, s);
         uint32_t q0 = kroq_quad_3600_i8x4_premasked(s[0], s[1], s[2], s[3]);
         uint32_t q1 = kroq_quad_3600_i8x4_premasked(s[4], s[5], s[6], s[7]);
 
-        const size_t a_off = (size_t)ti * 256u + (size_t)lane * 8u;
+        const int a_off = ti * 256 + lane * 8;
         #pragma unroll
         for (int m = 0; m < MR; m++) {
             if (m < m_rem) {
-                uint2 av = *reinterpret_cast<const uint2*>(A_i8 + (size_t)(m0 + m) * (size_t)K + a_off);
+                const int8_t* ap = A_i8 + (size_t)(m0 + m) * (size_t)K;
+                uint2 av = kroq_load_u2_i8_bounded(ap, a_off, K, kroq_ptr_aligned(ap, 8u));
                 acc[m] = kroq_dp4a_s8(av.x, q0, acc[m]);
                 acc[m] = kroq_dp4a_s8(av.y, q1, acc[m]);
             }
@@ -1022,22 +1204,24 @@ __global__ void kroq_decode_mrow_f16(
     const int m0    = (int)blockIdx.y * MR;
     if (row_n >= N || m0 >= M) return;
 
-    const int n_tiles = K >> 8;
+    const int n_tiles = (K > 0) ? (K >> 8) : 0;
     const int m_rem   = (M - m0 < MR) ? (M - m0) : MR;
-    const uint32_t* row_ptr = reinterpret_cast<const uint32_t*>(packed_w)
-                            + (size_t)row_n * (size_t)n_tiles * (size_t)U32_T;
+    const uint16_t* row_ptr = packed_w + (size_t)row_n * (size_t)n_tiles * (size_t)U32_T * 2u;
+    const int aligned_w = kroq_ptr_aligned(row_ptr, 4u);
 
     float acc[MR];
     #pragma unroll
     for (int m = 0; m < MR; m++) acc[m] = 0.0f;
 
-    uint32_t w_lo, w_hi;
-    kroq_warp_fetch_raw<RUNG>(row_ptr, lane, w_lo, w_hi);
+    uint32_t w_lo = 0u, w_hi = 0u;
+    if (n_tiles > 0) {
+        kroq_warp_fetch_raw_u16<RUNG>(row_ptr, lane, aligned_w, w_lo, w_hi);
+    }
 
     for (int ti = 0; ti < n_tiles; ti++) {
         uint32_t next_lo = 0u, next_hi = 0u;
         if (ti + 1 < n_tiles) {
-            kroq_warp_fetch_raw<RUNG>(row_ptr + (size_t)(ti + 1) * (size_t)U32_T, lane, next_lo, next_hi);
+            kroq_warp_fetch_raw_u16<RUNG>(row_ptr + (size_t)(ti + 1) * (size_t)U32_T * 2u, lane, aligned_w, next_lo, next_hi);
         }
         uint32_t s[8];
         kroq_warp_shfl_extract8<RUNG, B_BITS>(w_lo, w_hi, lane, s);
@@ -1046,13 +1230,14 @@ __global__ void kroq_decode_mrow_f16(
         float2 f45 = __half22float2(kroq_pair_cubic02_h2_premasked(s[4], s[5]));
         float2 f67 = __half22float2(kroq_pair_cubic02_h2_premasked(s[6], s[7]));
 
-        const size_t x_off4 = (size_t)ti * 64u + (size_t)lane * 2u;
+        const int k0 = ti * 256 + lane * 8;
         #pragma unroll
         for (int m = 0; m < MR; m++) {
             if (m < m_rem) {
-                const float4* xr4 = reinterpret_cast<const float4*>(X_f32 + (size_t)(m0 + m) * (size_t)K);
-                float4 xv0 = xr4[x_off4 + 0u];
-                float4 xv1 = xr4[x_off4 + 1u];
+                const float* xr = X_f32 + (size_t)(m0 + m) * (size_t)K;
+                const int aligned_x = kroq_ptr_aligned(xr, 16u);
+                float4 xv0 = kroq_load_f4_bounded(xr, k0 + 0, K, aligned_x);
+                float4 xv1 = kroq_load_f4_bounded(xr, k0 + 4, K, aligned_x);
                 float a = acc[m];
                 a = fmaf(f01.x, xv0.x, a);
                 a = fmaf(f01.y, xv0.y, a);
@@ -1133,7 +1318,8 @@ __device__ __forceinline__ void kroq_tile_load_ab(
         const int gm = tile_m + r;
         uint4 va = make_uint4(0u, 0u, 0u, 0u);
         if (gm < M) {
-            va = *reinterpret_cast<const uint4*>(A_i8 + (size_t)gm * (size_t)K + (size_t)(k0 + c));
+            const int8_t* ap = A_i8 + (size_t)gm * (size_t)K;
+            va = kroq_load_u4_i8_bounded(ap, k0 + c, K, kroq_ptr_aligned(ap, 16u));
         }
         *reinterpret_cast<uint4*>(&sA[r][c]) = va;
     }
@@ -1145,7 +1331,7 @@ __device__ __forceinline__ void kroq_tile_load_ab(
         const int c = (idx & 3) * 16;
         const int gn = tile_n + r;
         uint4 vb = make_uint4(0u, 0u, 0u, 0u);
-        if (gn < N) {
+        if (gn < N && (k0 + c) < K) {
             vb = kroq_load16_3600_i8<RUNG, B_BITS>(
                 packed_w, gn, ti, base_sub_k + c, n_tiles, total_bits, total_u16, ka, frac);
         }

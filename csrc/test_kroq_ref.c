@@ -417,6 +417,31 @@ static int test_fwht_a8_and_matvec(void) {
     }
     if (!isfinite(max_diff) || max_diff > 1.0f) fails++;
     free(pw);
+
+    /* H_128 output transform parity: identity dots -> FWHT128 -> svh */
+    {
+        uint16_t *pw2 = (uint16_t *)malloc(N * 64u * sizeof(uint16_t));
+        uint16_t svh[128];
+        float y_id[128], y_h128[128], y_ref[128];
+        if (!pw2) return fails + 1;
+        for (size_t i = 0; i < N * 64u; i++) pw2[i] = (uint16_t)(xorshift64(&rng) & 0xFFFFu);
+        for (size_t n = 0; n < N; n++) {
+            svh[n] = kroq_f32_to_fp16_rne(0.25f + 0.01f * (float)(n % 17u));
+        }
+        if (kroq_decode_linear_matvec_f32(pw2, N, K, 16, 64, orig, work, NULL, NULL,
+                                          KROQ_HMODE_IDENTITY, KROQ_HMODE_IDENTITY,
+                                          NULL, NULL, N, 1.0f, 0, y_id) != KROQ_OK) fails++;
+        if (kroq_decode_linear_matvec_f32(pw2, N, K, 16, 64, orig, work, NULL, NULL,
+                                          KROQ_HMODE_IDENTITY, KROQ_HMODE_H128,
+                                          svh, NULL, N, 1.0f, 0, y_h128) != KROQ_OK) fails++;
+        memcpy(y_ref, y_id, sizeof(y_ref));
+        kroq_fwht128_f32(y_ref);
+        for (size_t n = 0; n < N; n++) {
+            y_ref[n] *= kroq_fp16_to_f32(svh[n]);
+            if (fabsf(y_ref[n] - y_h128[n]) > 1e-5f) fails++;
+        }
+        free(pw2);
+    }
     return fails;
 }
 

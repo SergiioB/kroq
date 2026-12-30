@@ -978,7 +978,7 @@ __kernel void kroq_gemm_s8s8_32x32_h128_epilogue(
     if (apply_out_h128 != 0) {
         // Uniform across entire WG (no divergent barrier!)
         const int g0_sg = sg_m * 4;
-        const bool fast_h128_st = (has_residual == 0) && ((ldc & 3) == 0) && ((n_cnt & 31) == 0) && (m0 + 32 <= M);
+        const bool fast_h128_st = (has_residual == 0) && ((ldc & 7) == 0) && ((colx0 & 7) == 0) && ((n_cnt & 31) == 0) && (m0 + 32 <= M);
         #define XF_EPI_H128(FA, FB, ROFF) { \
             const float8 _t0 = (FA) + (FB); \
             const float8 _t1 = (FA) - (FB); \
@@ -1039,7 +1039,7 @@ __kernel void kroq_gemm_s8s8_32x32_h128_epilogue(
         const bool ok0 = (n0 + lane < n_cnt);
         const bool ok1 = (n0 + 16 + lane < n_cnt);
 #ifndef KROQ_PORTABLE_CPU
-        if ((has_residual == 0) && ((ldc & 3) == 0) && ((n_cnt & 31) == 0) && (m0 + 32 <= M)) {
+        if ((has_residual == 0) && ((ldc & 7) == 0) && ((colx0 & 7) == 0) && ((n_cnt & 31) == 0) && (m0 + 32 <= M)) {
             const float8 s0 = vload8(0, Sx + m0)      * w_scale;
             const float8 s1 = vload8(0, Sx + m0 + 8)  * w_scale;
             const float8 s2 = vload8(0, Sx + m0 + 16) * w_scale;
@@ -1178,7 +1178,9 @@ __kernel void kroq_direct_reg_s8s8_m32_k4(
     __attribute__((opencl_unroll_hint(1)))
     for (int kt = 0; kt < k_tiles; kt += 2) {
         const int4 b_lo = xf_unpack_k4_tile_to_vnni_col(trel + ((long)kt * n_tiles_n + n_tile) * 32L, lane);
-        const int4 b_hi = xf_unpack_k4_tile_to_vnni_col(trel + ((long)(kt + 1) * n_tiles_n + n_tile) * 32L, lane);
+        const int4 b_hi = (kt + 1 < k_tiles)
+            ? xf_unpack_k4_tile_to_vnni_col(trel + ((long)(kt + 1) * n_tiles_n + n_tile) * 32L, lane)
+            : (int4)(0);
 #ifdef KROQ_PORTABLE_CPU
         const int k0 = kt << 4;
         const int gn = n0 + lane;

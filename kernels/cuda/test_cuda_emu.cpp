@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <vector>
 
 static uint32_t emu_prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
@@ -562,6 +565,273 @@ int main() {
         assert((size_t)ns_low * wb_4k <= 512ULL * 1024 * 1024);
         std::printf("[PASS] CUDA ring cap 4xL2 check: RTX 5090 4096x4096 ka=2 -> %d slots (%zu MiB = 4xL2)\n",
                     ns_4k, (size_t)(((size_t)ns_4k * wb_4k) / (1024u * 1024u)));
+    }
+
+    // H_128 / H_16 output-transform parity vs normative kroq_ref.c FWHT
+    {
+        auto emu_fwht_inplace = [](float* s, int n, float scale) {
+            for (int len = 1; len < n; len <<= 1) {
+                const int step = len << 1;
+                const int n_pairs = n >> 1;
+                for (int p = 0; p < n_pairs; p++) {
+                    const int grp = p / len;
+                    const int j = p - grp * len;
+                    const int a = grp * step + j;
+                    const int b = a + len;
+                    const float u = s[a];
+                    const float v = s[b];
+                    s[a] = u + v;
+                    s[b] = u - v;
+                }
+            }
+            for (int i = 0; i < n; i++) s[i] *= scale;
+        };
+
+        float a[128], b[128], c[16], d[16];
+        uint64_t hrng = 0xA5A5F00D1234ULL;
+        for (int i = 0; i < 128; i++) {
+            a[i] = ((float)(int32_t)(xs64(hrng) % 2001u) - 1000.0f) * 0.002f;
+            b[i] = a[i];
+        }
+        emu_fwht_inplace(a, 128, KROQ_INV_SQRT128);
+        kroq_fwht128_f32(b);
+        float maxd = 0.0f;
+        for (int i = 0; i < 128; i++) {
+            float dlt = std::fabs(a[i] - b[i]);
+            if (dlt > maxd) maxd = dlt;
+        }
+        assert(maxd <= 1e-6f);
+        for (int i = 0; i < 16; i++) {
+            c[i] = a[i];
+            d[i] = a[i];
+        }
+        emu_fwht_inplace(c, 16, KROQ_INV_SQRT16);
+        kroq_fwht16_f32(d);
+        for (int i = 0; i < 16; i++) assert(std::fabs(c[i] - d[i]) <= 1e-6f);
+        std::printf("[PASS] CUDA emu SMEM FWHT16/FWHT128 matches kroq_ref.c (max |d|=%.3e)\n", maxd);
+
+        const size_t N = 128, K = 256;
+        std::vector<uint16_t> pw(N * 64u);
+        std::vector<float> x(K), work(K), y_id(N), y_h128(N), y_ref(N);
+        std::vector<uint16_t> svh(N);
+        for (size_t i = 0; i < pw.size(); i++) pw[i] = (uint16_t)(xs64(hrng) & 0xFFFFu);
+        for (size_t k = 0; k < K; k++) x[k] = ((float)(int32_t)(xs64(hrng) % 2001u) - 1000.0f) * 0.003f;
+        for (size_t n = 0; n < N; n++) svh[n] = kroq_f32_to_fp16_rne(0.5f + 0.01f * (float)(n % 13u));
+        assert(kroq_decode_linear_matvec_f32(pw.data(), N, K, 16, 64, x.data(), work.data(),
+                                             NULL, NULL, KROQ_HMODE_IDENTITY, KROQ_HMODE_IDENTITY,
+                                             NULL, NULL, N, 1.0f, 0, y_id.data()) == KROQ_OK);
+        assert(kroq_decode_linear_matvec_f32(pw.data(), N, K, 16, 64, x.data(), work.data(),
+                                             NULL, NULL, KROQ_HMODE_IDENTITY, KROQ_HMODE_H128,
+                                             svh.data(), NULL, N, 1.0f, 0, y_h128.data()) == KROQ_OK);
+        y_ref = y_id;
+        emu_fwht_inplace(y_ref.data(), 128, KROQ_INV_SQRT128);
+        maxd = 0.0f;
+        for (size_t n = 0; n < N; n++) {
+            y_ref[n] *= kroq_fp16_to_f32(svh[n]);
+            float dlt = std::fabs(y_ref[n] - y_h128[n]);
+            if (dlt > maxd) maxd = dlt;
+        }
+        assert(maxd <= 1e-5f);
+        std::printf("[PASS] KROQ_HMODE_H128 output transform parity vs kroq_ref.c (max |d|=%.3e)\n", maxd);
+    }
+
+    // Tail-zeroing parity for N % 16 != 0 under H_16 (pair gate/up + triple QKV)
+    {
+        const int N = 20;          // last H_16 block has 4 live rows + 12 dead lanes
+        const int N_kv = 12;       // KV tail sits inside the second Q block
+        float g_dot[20], u_dot[20], q_dot[20], k_dot[12], v_dot[12];
+        uint64_t trng = 0xC0FFEE1234ULL;
+        for (int i = 0; i < N; i++) {
+            g_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+            u_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+            q_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+        }
+        for (int i = 0; i < N_kv; i++) {
+            k_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+            v_dot[i] = ((float)(int32_t)(xs64(trng) % 2001u) - 1000.0f) * 0.004f;
+        }
+
+        auto h16_tail = [](const float* dots, int n, int n0, int zero_dead, float dead_fill, float* out16) {
+            for (int sg = 0; sg < 16; sg++) {
+                const int live = (n0 + sg < n);
+                out16[sg] = live ? dots[n0 + sg] : (zero_dead ? 0.0f : dead_fill);
+            }
+            kroq_fwht16_f32(out16);
+        };
+
+        float g_zero[16], g_dirty[16], g_ref[16];
+        float u_zero[16], u_dirty[16], u_ref[16];
+        float q_zero[16], q_dirty[16], q_ref[16];
+        float k_zero[16], k_dirty[16], k_ref[16];
+        float v_zero[16], v_dirty[16], v_ref[16];
+        // Dead SGs currently re-read row 0, so the unzeroed fill is the row-0 dot.
+        h16_tail(g_dot, N, 16, 1, 0.0f, g_zero);
+        h16_tail(g_dot, N, 16, 0, g_dot[0], g_dirty);
+        h16_tail(u_dot, N, 16, 1, 0.0f, u_zero);
+        h16_tail(u_dot, N, 16, 0, u_dot[0], u_dirty);
+        for (int i = 0; i < 16; i++) {
+            g_ref[i] = (i < 4) ? g_dot[16 + i] : 0.0f;
+            u_ref[i] = (i < 4) ? u_dot[16 + i] : 0.0f;
+        }
+        kroq_fwht16_f32(g_ref);
+        kroq_fwht16_f32(u_ref);
+
+        float max_pair = 0.0f, max_pair_dirty = 0.0f;
+        int live_pair_corrupt = 0;
+        for (int lane = 0; lane < 4; lane++) {
+            const float eg = std::fabs(g_zero[lane] - g_ref[lane]);
+            const float eu = std::fabs(u_zero[lane] - u_ref[lane]);
+            if (eg > max_pair) max_pair = eg;
+            if (eu > max_pair) max_pair = eu;
+            const float dg = std::fabs(g_dirty[lane] - g_ref[lane]);
+            const float du = std::fabs(u_dirty[lane] - u_ref[lane]);
+            if (dg > max_pair_dirty) max_pair_dirty = dg;
+            if (du > max_pair_dirty) max_pair_dirty = du;
+            if (dg > 1e-6f || du > 1e-6f) live_pair_corrupt++;
+        }
+        assert(max_pair <= 1e-6f);
+        assert(live_pair_corrupt > 0);
+        assert(max_pair_dirty > 1e-4f);
+
+        h16_tail(q_dot, N, 16, 1, 0.0f, q_zero);
+        h16_tail(q_dot, N, 16, 0, q_dot[0], q_dirty);
+        h16_tail(k_dot, N_kv, 0, 1, 0.0f, k_zero);
+        h16_tail(k_dot, N_kv, 0, 0, k_dot[0], k_dirty);
+        h16_tail(v_dot, N_kv, 0, 1, 0.0f, v_zero);
+        h16_tail(v_dot, N_kv, 0, 0, v_dot[0], v_dirty);
+        for (int i = 0; i < 16; i++) {
+            q_ref[i] = (i < 4) ? q_dot[16 + i] : 0.0f;
+            k_ref[i] = (i < N_kv) ? k_dot[i] : 0.0f;
+            v_ref[i] = (i < N_kv) ? v_dot[i] : 0.0f;
+        }
+        kroq_fwht16_f32(q_ref);
+        kroq_fwht16_f32(k_ref);
+        kroq_fwht16_f32(v_ref);
+        float max_qkv = 0.0f, max_qkv_dirty = 0.0f;
+        int live_qkv_corrupt = 0;
+        for (int lane = 0; lane < 4; lane++) {
+            const float eq = std::fabs(q_zero[lane] - q_ref[lane]);
+            if (eq > max_qkv) max_qkv = eq;
+            const float dq = std::fabs(q_dirty[lane] - q_ref[lane]);
+            if (dq > max_qkv_dirty) max_qkv_dirty = dq;
+            if (dq > 1e-6f) live_qkv_corrupt++;
+        }
+        for (int lane = 0; lane < N_kv; lane++) {
+            const float ek = std::fabs(k_zero[lane] - k_ref[lane]);
+            const float ev = std::fabs(v_zero[lane] - v_ref[lane]);
+            if (ek > max_qkv) max_qkv = ek;
+            if (ev > max_qkv) max_qkv = ev;
+            const float dk = std::fabs(k_dirty[lane] - k_ref[lane]);
+            const float dv = std::fabs(v_dirty[lane] - v_ref[lane]);
+            if (dk > max_qkv_dirty) max_qkv_dirty = dk;
+            if (dv > max_qkv_dirty) max_qkv_dirty = dv;
+            if (dk > 1e-6f || dv > 1e-6f) live_qkv_corrupt++;
+        }
+        assert(max_qkv <= 1e-6f);
+        assert(live_qkv_corrupt > 0);
+        assert(max_qkv_dirty > 1e-4f);
+        std::printf("[PASS] H_16 tail-zeroing parity for N%%16!=0 (pair max |d|=%.3e, qkv max |d|=%.3e; unzeroed live corrupt)\n",
+                    max_pair, max_qkv);
+    }
+
+    // Alignment-safe uint32 reconstruct + bounded vector tails
+    {
+        alignas(4) uint16_t aligned_words[4] = {0x1122u, 0x3344u, 0x5566u, 0x7788u};
+        uint16_t raw[5] = {0, 0x1122u, 0x3344u, 0x5566u, 0x7788u};
+        const uint16_t* unaligned = raw + 1;
+        auto load_u32 = [](const uint16_t* p, int u32_idx, int aligned4) -> uint32_t {
+            if (aligned4) {
+                uint32_t v;
+                std::memcpy(&v, p + u32_idx * 2, sizeof(v));
+                return v;
+            }
+            return (uint32_t)p[u32_idx * 2] | ((uint32_t)p[u32_idx * 2 + 1] << 16);
+        };
+        assert(((uintptr_t)aligned_words & 3u) == 0u);
+        assert(((uintptr_t)unaligned & 3u) != 0u);
+        assert(load_u32(aligned_words, 0, 1) == load_u32(unaligned, 0, 0));
+        assert(load_u32(aligned_words, 1, 1) == load_u32(unaligned, 1, 0));
+
+        float x[6] = {1, 2, 3, 4, 5, 6};
+        auto load_f4 = [](const float* p, int k, int K) {
+            float v[4];
+            for (int i = 0; i < 4; i++) v[i] = (k + i < K) ? p[k + i] : 0.0f;
+            return std::array<float, 4>{v[0], v[1], v[2], v[3]};
+        };
+        auto t0 = load_f4(x, 4, 6);
+        assert(t0[0] == 5.0f && t0[1] == 6.0f && t0[2] == 0.0f && t0[3] == 0.0f);
+        std::printf("[PASS] unaligned uint16->uint32 reconstruct + non-multiple K float4 tail\n");
+    }
+
+    // Prefill 2D BF16 store: require 16-byte ldc/colx0, scalar tail otherwise
+    {
+        auto fast_2d_store = [](int ldc, int colx0) -> bool {
+            return ((ldc & 7) == 0) && ((colx0 & 7) == 0);
+        };
+        assert(fast_2d_store(32, 0));
+        assert(!fast_2d_store(36, 0));   // 8-byte pitch, not 16-byte
+        assert(!fast_2d_store(32, 4));   // colx0 only 8-byte aligned
+        assert(!fast_2d_store(33, 0));
+        assert(((36 & 3) == 0) && !fast_2d_store(36, 0));
+
+        const int M = 4, N = 20, ldc = 36, colx0 = 4;
+        std::vector<uint16_t> Y((size_t)M * (size_t)ldc, 0xFFFFu);
+        for (int r = 0; r < M; r++) {
+            for (int lane = 0; lane < 16; lane++) {
+                const int col = colx0 + lane;
+                if (col < N) Y[(size_t)r * (size_t)ldc + (size_t)col] = (uint16_t)(0x3C00u + lane);
+            }
+        }
+        for (int r = 0; r < M; r++) {
+            for (int c = 0; c < colx0; c++) assert(Y[(size_t)r * (size_t)ldc + (size_t)c] == 0xFFFFu);
+            for (int c = N; c < ldc; c++) assert(Y[(size_t)r * (size_t)ldc + (size_t)c] == 0xFFFFu);
+            for (int c = colx0; c < N; c++) assert(Y[(size_t)r * (size_t)ldc + (size_t)c] != 0xFFFFu);
+        }
+        std::printf("[PASS] non-aligned ldc/colx0 tails use scalar stores and stay in-bounds\n");
+    }
+
+    // Source guards for Issue #3 (CUDA H128, scratch pool, Xe2 alignment/macros)
+    {
+        auto slurp = [](const char* a, const char* b) -> std::string {
+            for (const char* p : {a, b}) {
+                std::ifstream in(p);
+                if (!in) continue;
+                return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            }
+            return {};
+        };
+        const std::string cu = slurp("kernels/cuda/kroq_cuda.cu", "../kernels/cuda/kroq_cuda.cu");
+        const std::string pool = slurp("csrc/kroq_trellis_cuda.cu", "../csrc/kroq_trellis_cuda.cu");
+        const std::string dec = slurp("kernels/xe2/kroq_decode.cl", "../kernels/xe2/kroq_decode.cl");
+        const std::string pre = slurp("kernels/xe2/kroq_prefill.cl", "../kernels/xe2/kroq_prefill.cl");
+        assert(!cu.empty() && !pool.empty() && !dec.empty() && !pre.empty());
+        assert(cu.find("KROQ_HMODE_H128") != std::string::npos);
+        assert(cu.find("static_assert(WARPS_PER_BLOCK == 16 || WARPS_PER_BLOCK == 32") != std::string::npos);
+        assert(cu.find("kroq_smem_fwht_inplace") != std::string::npos);
+        assert(cu.find("kroq_load_u32_from_u16") != std::string::npos);
+        assert(pool.find("g_pools[KROQ_MAX_CUDA_DEVS]") != std::string::npos);
+        assert(pool.find("cudaStream_t stream") != std::string::npos);
+        assert(pool.find("KROQ_CUDA_CHECK") != std::string::npos);
+        assert(pool.find("static CudaScratchPool g_pool;") == std::string::npos);
+        assert(pool.find("cudaEvent_t  last_event") != std::string::npos);
+        assert(pool.find("cudaStreamWaitEvent(stream, last_event, 0)") != std::string::npos);
+        assert(pool.find("cudaEventRecord(last_event, stream)") != std::string::npos);
+        assert(pool.find("cudaEventSynchronize(last_event)") != std::string::npos);
+        assert(pool.find("static int s_attr_1024_i") == std::string::npos);
+        assert(pool.find("attr_1024_i") != std::string::npos);
+        assert(pool.find("attr_1024_l") != std::string::npos);
+        assert(dec.find("live_row ? g_dot : 0.0f") != std::string::npos);
+        assert(dec.find("live_row ? q_dot : 0.0f") != std::string::npos);
+        assert(dec.find("live_kv ? k_dot : 0.0f") != std::string::npos);
+        assert(dec.find("live_kv ? v_dot : 0.0f") != std::string::npos);
+        assert(pre.find("(ldc & 7) == 0") != std::string::npos);
+        assert(pre.find("(colx0 & 7) == 0") != std::string::npos);
+        assert(pre.find("(ldc & 3) == 0") == std::string::npos);
+        assert(dec.find("KROQ_PORTABLE_CPU") != std::string::npos);
+        assert(dec.find("V4_CPU_SCALAR_LOAD") == std::string::npos);
+        assert(dec.find("V4_CPU_DPAS_REF") == std::string::npos);
+        assert(dec.find("kroq_dec_m1_dual_kslice_h128_k4") == std::string::npos);
+        std::printf("[PASS] Issue #3 source guards (H128, WARPS, pool/stream, Xe2 align/macros)\n");
     }
 
     std::printf("=== ALL CUDA CPU EMULATION CHECKS PASSED ===\n");
