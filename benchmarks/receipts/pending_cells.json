@@ -15,5 +15,14 @@
   "LFM3-1.7B KroQ-v1 2.0bpw plain (non-Zipf) downstream suite (MMLU 1000, ARC-C 500, GSM8K 300, HumanEval 164)",
   "LFM3-1.7B cross-mode INT8-vs-FP16 prefill and C=1 vs C=16 parity probes across all tiers",
   "LFM3-1.7B KroQ-v1 secondary sealed6 summary metrics (med_kl, fidelity, top1, delta_ppl; macro and per-domain FP64 KL are complete)"
+ ],
+ "pareto_v2_receipt_ingestion": [
+  "INT4 W4A8 G256 RTN: A16=511.839 / A8=542.147 mnat pending JSON receipt ingestion (receipt notes record audit_passed=False)",
+  "MXFP4: A16=557.335 / A8=601.118 mnat pending JSON receipt ingestion",
+  "MXFP4-H128: A16=545.339 / A8=557.31 mnat pending JSON receipt ingestion",
+  "NVFP4: A16=261.12 / A8=310.267 mnat pending JSON receipt ingestion",
+  "NVFP4-H128: A16=373.761 / A8=385.932 mnat pending JSON receipt ingestion",
+  "XeFITQ-KFC fq4: A16=161.102 / A8=161.363 mnat pending JSON receipt ingestion",
+  "XeFITQ-KFC fq4 o_proj rot128: A16=152.501 / A8=156.604 mnat pending JSON receipt ingestion"
  ]
 }

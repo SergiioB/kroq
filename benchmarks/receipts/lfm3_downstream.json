@@ -2,9 +2,9 @@
  "schema": "kroq_receipt_lfm3_downstream_v1",
  "source": "trend_lfm3_summary.json (created 2026-12-28T19:19:40Z, phase phase2_done_kroq_2p5) + parts/trend_lfm3_kroq_2p5_gsm8k.json",
  "protocol": {
-  "binary": "/tmp/xe-serve-lfm3-snap",
+  "binary": "xe-serve LFM3-1.7B runtime snapshot (canonical repo-relative model runtime; local path omitted)",
   "server_flags": "--no-auto --no-vision --max-seq 8192 --max-concurrent 1 (default BF16 KV; LFM3 fail-closes explicit --kv-quant and C>1)",
-  "mc_scoring": "/v1/completions greedy max_tokens=1, temperature=0 (LFM3 run_lfm3_session omits sampler.logprobs(sp))",
+  "mc_scoring": "/v1/completions greedy max_tokens=1, temperature=0 without logprobs (LFM3 run_lfm3_session omits sampler.logprobs(sp)); the emitted 1-token completion is matched to the gold choice letter (0 non-letter items)",
   "gen_scoring": "run_downstream_bench.py default (chat, thinking=off, gsm8k_max_tokens=2048, humaneval_max_tokens=1024, bwrap sandbox)",
   "seed": 42
  },

@@ -286,7 +286,7 @@ def test_locked_v1_flags_4vex_stream_and_krz1_row_offsets(tmp_path: Path) -> Non
     assert vrep["linear_layers"] == 3 and vrep["zipf_tables"] == 1
 
 
-def test_audit29_fix1_backward_fisher_and_kf_lagrangian_mckp(tmp_path: Path) -> None:
+def test_backward_fisher_validation_and_kf_lagrangian_mckp(tmp_path: Path) -> None:
     """Backward Fisher guard: reject forward E[y^2], enforce true backward Fisher & kf_lagrangian_sum_kl_v1."""
     from safetensors.numpy import save_file
     from kroq.quant import (
@@ -351,7 +351,7 @@ def test_audit29_fix1_backward_fisher_and_kf_lagrangian_mckp(tmp_path: Path) -> 
     assert ok_man["plan"]["mckp_mode"] == "kf_lagrangian_sum_kl_v1"
 
 
-def test_audit29_fix2_no_fp16_sq_double_scaling_clean_fp16_inscale() -> None:
+def test_fp16_suh_single_scale_and_clean_fp16_inscale() -> None:
     """FP16 suh contract: use_fp16_sq=False default, zero double-scaling, clean fp16_inscale."""
     from kroq.codec import fwht_blocks_f32, unpack_batch_n16
     from kroq.quant import quantize_linear_matrix
@@ -386,7 +386,7 @@ def test_audit29_fix2_no_fp16_sq_double_scaling_clean_fp16_inscale() -> None:
     assert rel_err < 1e-5, f"Double-scaling or suh mismatch: rel_err={rel_err}"
 
 
-def test_audit29_fix3_healer_caches_bf16_teacher_and_improves() -> None:
+def test_healer_caches_bf16_teacher_and_improves_kl() -> None:
     """Forward-KL heal guard: BF16 teacher cached before overwrite, fail-closed self-teacher guard, heal_improved=True."""
     from kroq.healer import heal_linear_stack_forward_kl
 
@@ -422,7 +422,7 @@ def test_audit29_fix3_healer_caches_bf16_teacher_and_improves() -> None:
     assert set(healed.keys()) == set(quant.keys())
 
 
-def test_audit29_fix4_canonical_gate_proj_and_krq1_krz1(tmp_path: Path) -> None:
+def test_canonical_gate_proj_normalization_and_krq1_krz1_headers(tmp_path: Path) -> None:
     """Canonical layer naming: normalize self_attn.g_proj -> self_attn.gate_proj, drop duplicate passthrough, KRQ1/KRZ1 v1."""
     from safetensors.numpy import load_file, save_file
     from kroq.format import normalize_canonical_layer_name

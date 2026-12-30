@@ -81,15 +81,19 @@ Source: [`receipts/lfm3_sealed6_pareto.json`](receipts/lfm3_sealed6_pareto.json)
 
 `pareto_v2` uses 3 domains (`prose`, `code`, `math`), `510` tokens/domain, and FP16-cached teacher logits. Absolute mnat values differ from `sealed6` by `6–20×`; never plot on the `sealed6` axis.
 
-| Format | `eff_bpw` | A16 macro (`mnat`) | A8 macro (`mnat`) |
-|---|---:|---:|---:|
-| `INT4 W4A8 G256 RTN` | `4.125` | `511.839` | `542.147` |
-| `MXFP4` | `4.25` | `557.335` | `601.118` |
-| `MXFP4-H128` | `4.25031` | `545.339` | `557.31` |
-| `NVFP4` | `4.50001` | `261.12` | `310.267` |
-| `NVFP4-H128` | `4.50031` | `373.761` | `385.932` |
-| `XeFITQ-KFC fq4` | `4.01293` | `161.102` | `161.363` |
-| `XeFITQ-KFC fq4 o_proj rot128` | `4.01346` | `152.501` | `156.604` |
+**Receipt status (2026-12-30):** Every A16/A8 macro number in this table is a historical `pareto_v2` result from the 2026-12-26 3-domain run and is **pending receipt ingestion** into `benchmarks/receipts/`. The matching rows in [`receipts/lfm3_sealed6_pareto.json`](receipts/lfm3_sealed6_pareto.json) currently have `sealed6_macro_kl_mnat: null` and no `pareto_v2` score fields; the seven rows below (`INT4 W4A8 G256 RTN`, `MXFP4`, `MXFP4-H128`, `NVFP4`, `NVFP4-H128`, `XeFITQ-KFC fq4`, `XeFITQ-KFC fq4 o_proj rot128`) are tracked in [`receipts/pending_cells.json`](receipts/pending_cells.json). Do not cite them as receipt-backed until the per-format `pareto_v2` JSON receipts are added.
+
+| Format | `eff_bpw` | A16 macro (`mnat`) | A8 macro (`mnat`) | Receipt status |
+|---|---:|---:|---:|---|
+| `INT4 W4A8 G256 RTN` (`audit_passed=False`) | `4.125` | `511.839` | `542.147` | pending ingestion |
+| `MXFP4` | `4.25` | `557.335` | `601.118` | pending ingestion |
+| `MXFP4-H128` | `4.25031` | `545.339` | `557.31` | pending ingestion |
+| `NVFP4` | `4.50001` | `261.12` | `310.267` | pending ingestion |
+| `NVFP4-H128` | `4.50031` | `373.761` | `385.932` | pending ingestion |
+| `XeFITQ-KFC fq4` | `4.01293` | `161.102` | `161.363` | pending ingestion |
+| `XeFITQ-KFC fq4 o_proj rot128` | `4.01346` | `152.501` | `156.604` | pending ingestion |
+
+- **`INT4 W4A8 G256 RTN` audit disclosure:** `receipts/lfm3_sealed6_pareto.json` records `audit_passed=False` for this baseline row. It is shown only as a historical 3-domain reference, not as a verified equivalence claim.
 
 ---
 
@@ -128,7 +132,7 @@ Observed deltas vs BF16: KroQ 4.0 decode **`+61.3%`** (`222.51` vs `137.97 tok/s
 ## 3. `LFM3-1.7B` — Real Downstream Suite (Paired vs BF16)
 Source: [`receipts/lfm3_downstream.json`](receipts/lfm3_downstream.json)
 
-Protocol: seed `42`, single-concurrency BF16 KV (`max_seq = 8192`). MMLU (1,000, 5-shot) and ARC-C (500, 0-shot) use `/v1/completions` greedy `max_tokens = 1` (0 non-letter items); GSM8K (300, 0-shot, `max_tokens = 2048`) and HumanEval (164, `pass@1`, `max_tokens = 1024`, `bwrap` sandbox) use default chat generation with thinking off.
+Protocol: seed `42`, single-concurrency BF16 KV (`max_seq = 8192`). **Choice-scoring protocol:** MMLU (1,000, 5-shot) and ARC-C (500, 0-shot) were scored with `/v1/completions` greedy decoding at `max_tokens = 1`, `temperature = 0`, **without logprobs** — the emitted single-token completion is matched to the answer letter (`0` non-letter items across all tiers). This is a single-token greedy choice-accuracy check, distinct from the default `eval/run_downstream_bench.py` logprob choice path (`max_tokens = 1`, `logprobs = 20`); see `docs/EVALUATION_METHODOLOGY.md` §3.2. GSM8K (300, 0-shot, `max_tokens = 2048`) and HumanEval (164, `pass@1`, `max_tokens = 1024`, `bwrap` sandbox) use default chat generation with thinking off. All task accuracies are paired item-by-item against BF16 in `receipts/lfm3_downstream.json`.
 
 ### 3.1 BF16 Baseline vs KroQ-v1 `4.0 bpw` and `2.0 bpw + Zipf-MCKP` — Complete 4/4 Parity
 

@@ -90,6 +90,7 @@ The standard-library-only runner is [`eval/run_downstream_bench.py`](../eval/run
 The runner targets any OpenAI-compatible HTTP inference endpoint (e.g. `xe-serve`, `vLLM`, `llama-server`). Key contract conventions baked into the scorer:
 
 - `echo: true` is rejected on `/v1/completions` (HTTP 400); choice scoring uses `max_tokens: 1`, `temperature: 0`, `logprobs: 20`.
+- **Greedy `max_tokens = 1` choice protocol (used by the `LFM3-1.7B` downstream receipt):** when the runtime snapshot omits sampler logprobs, MMLU and ARC-C are scored with `/v1/completions` greedy decoding at `max_tokens = 1`, `temperature = 0`, and the emitted single-token completion is matched to the gold answer letter (`0` non-letter items). Receipts record `scoring_mode: "completions_greedy_max_tokens_1"` on those tasks. This is a single-token greedy accuracy check, not logprob/KL scoring; do not compare its logit margins to logprob-based runs.
 - `max_tokens: 0` is rejected everywhere.
 - `/v1/chat/completions` requires `logprobs` boolean and `top_logprobs` integer `0..20`; the default scoring endpoint is `chat` with `chat_template_kwargs: {"enable_thinking": false}` so reasoning models emit the answer token directly.
 - Logprobs are exact log-softmax over the full vocabulary from raw logits, unaffected by sampling temperature/top-k/top-p.
