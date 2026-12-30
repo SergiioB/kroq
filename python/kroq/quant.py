@@ -47,6 +47,9 @@ from .format import (
     compute_moe_4k_slab_layout,
     is_4k_aligned,
     load_safetensors_file,
+    load_safetensors_tensor,
+    read_safetensors_header,
+    save_safetensors_mixed,
     normalize_canonical_layer_name,
     parse_header,
     parse_zipf_header,
@@ -1291,9 +1294,12 @@ def quantize_safetensors_checkpoint(
     verify_0ulp: bool = True,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
-    """Quantize a local safetensors checkpoint into KroQ v1.0 (KRQ1/KRZ1) format."""
-    from safetensors.numpy import save_file
+    """Quantize a local safetensors checkpoint into KroQ v1.0 (KRQ1/KRZ1) format.
 
+    Inspects safetensors headers first so ``dry_run=True`` is strictly metadata-only (zero tensor
+    payload I/O), loads only quantized tensors on demand, and streams passthrough tensors in their
+    original safetensors dtype/bytes (preserving BF16/FP8 with zero FP32 bloat).
+    """
     preset = TIERS[tier]
     target_bpw = float(bpw if bpw is not None else preset["bpw"])
     sb = int(state_bits if state_bits is not None else preset["state_bits"])
@@ -1301,42 +1307,58 @@ def quantize_safetensors_checkpoint(
     use_zipf = bool(preset["zipf_mckp"] if zipf_mckp is None else zipf_mckp)
     use_moe4k = bool(preset["moe_4k_slab"] if moe_4k_slab is None else moe_4k_slab)
 
+    if use_fp16_sq:
+        raise ValueError(
+            "use_fp16_sq=True is disabled; use clean fp16_inscale or bit1 suh."
+        )
+
     in_path = Path(input_path)
     st_files = [in_path] if in_path.is_file() else sorted(in_path.glob("*.safetensors"))
     if not st_files:
         raise FileNotFoundError(f"No .safetensors files found at {in_path}")
 
-    # Load or dry-run plan
-    weights: Dict[str, np.ndarray] = {}
+    # Metadata-only header pass: never decodes tensor payloads into RAM during inspection / dry_run.
+    tensor_index: Dict[str, Tuple[Path, Dict[str, Any], int]] = {}
     for sf in st_files:
-        weights.update(load_safetensors_file(sf))
+        meta, data_offset = read_safetensors_header(sf)
+        for key, entry in meta.items():
+            if key == "__metadata__":
+                continue
+            if not isinstance(entry, dict) or "dtype" not in entry or "shape" not in entry:
+                raise ValueError(f"{sf}: malformed safetensors entry for {key!r}")
+            tensor_index[key] = (sf, entry, data_offset)
 
     linear_keys: List[str] = []
     vocab_keys: List[str] = []
     passthrough_keys: List[str] = []
-    sensitivities: Dict[str, Tuple[int, float]] = {}
+    linear_params = 0
+    vocab_params = 0
+    passthrough_params = 0
+    passthrough_original_bytes = 0
 
-    for k, arr in sorted(weights.items()):
-        if arr.ndim == 2 and ("embed" in k or "lm_head" in k):
+    for k in sorted(tensor_index.keys()):
+        _sf, entry, _off = tensor_index[k]
+        shape = tuple(int(d) for d in entry["shape"])
+        n_elem = int(np.prod(shape, dtype=np.int64)) if shape else 1
+        start, end = entry["data_offsets"]
+        nbytes = int(end - start)
+        if len(shape) == 2 and ("embed" in k or "lm_head" in k):
             vocab_keys.append(k)
-        elif arr.ndim == 2 and min(arr.shape) >= 16 and arr.shape[1] >= 16:
+            vocab_params += n_elem
+        elif len(shape) == 2 and min(shape) >= 16 and shape[1] >= 16:
             linear_keys.append(k)
-            # Variance-based proxy sensitivity when no calibration Hessian is supplied
-            sensitivities[k] = (int(arr.size), float(np.var(arr.astype(np.float32))) + 1e-6)
+            linear_params += n_elem
         else:
             passthrough_keys.append(k)
-
-    if use_fp16_sq:
-        raise ValueError(
-            "use_fp16_sq=True is disabled; use clean fp16_inscale or bit1 suh."
-        )
+            passthrough_params += n_elem
+            passthrough_original_bytes += nbytes
 
     # Normalize legacy self_attn.g_proj -> self_attn.gate_proj & suppress duplicates.
     canonical_name_map: Dict[str, str] = {}
     replaced_passthrough: set[str] = set()
     best_key_for_canon: Dict[str, str] = {}
     for k in linear_keys:
-        canon_k = normalize_canonical_layer_name(k, weights.keys())
+        canon_k = normalize_canonical_layer_name(k, tensor_index.keys())
         canonical_name_map[k] = canon_k
         if canon_k != k:
             replaced_passthrough.add(canon_k)
@@ -1347,6 +1369,10 @@ def quantize_safetensors_checkpoint(
     passthrough_keys = [k for k in passthrough_keys if k not in replaced_passthrough]
     linear_keys = [best_key_for_canon[ck] for ck in sorted(best_key_for_canon.keys())]
 
+    def _load_one(k: str) -> np.ndarray:
+        sf, entry, data_offset = tensor_index[k]
+        return load_safetensors_tensor(sf, k, entry, data_offset)
+
     # Use exact Kronecker-Fisher Lagrangian sum-KL MCKP when backward Fisher is supplied.
     mckp_mode = "proxy_var_mckp_1_8"
     if linear_keys and dy_map is not None:
@@ -1354,8 +1380,15 @@ def quantize_safetensors_checkpoint(
             raise ValueError(
                 "dy_is_backward=False rejected fail-closed (forward E[y^2] forbidden)"
             )
-        layer_shapes = {k: (int(weights[k].shape[0]), int(weights[k].shape[1])) for k in linear_keys}
-        w_frob = {k: float(np.sum(np.square(weights[k].astype(np.float64)))) for k in linear_keys}
+        layer_shapes = {
+            k: (int(tensor_index[k][1]["shape"][0]), int(tensor_index[k][1]["shape"][1]))
+            for k in linear_keys
+        }
+        w_frob = (
+            None
+            if dry_run
+            else {k: float(np.sum(np.square(_load_one(k).astype(np.float64)))) for k in linear_keys}
+        )
         h_arg = h_map if h_map is not None else {}
         kf_plan = solve_kf_lagrangian_mckp_v1(
             layer_shapes,
@@ -1369,7 +1402,19 @@ def quantize_safetensors_checkpoint(
             raise ValueError(f"Backward Fisher validation failed: {kf_plan.get('fallback_reason')}")
         rate_map = {k: bpw_to_n16(bpw_val, snap_eighth=True) for k, bpw_val in kf_plan["layer_assignments"].items()}
         mckp_mode = kf_plan["mode"]
+    elif linear_keys and dry_run:
+        # Strictly metadata-only dry-run: zero tensor payload reads.
+        sensitivities = {
+            k: (int(np.prod(tensor_index[k][1]["shape"], dtype=np.int64)), 1.0)
+            for k in linear_keys
+        }
+        rate_map = allocate_mckp_1_8_rates(sensitivities, target_bpw=target_bpw)
+        mckp_mode = "dry_run_metadata_only"
     else:
+        sensitivities: Dict[str, Tuple[int, float]] = {}
+        for k in linear_keys:
+            arr = _load_one(k)
+            sensitivities[k] = (int(arr.size), float(np.var(arr.astype(np.float32))) + 1e-6)
         rate_map = allocate_mckp_1_8_rates(sensitivities, target_bpw=target_bpw) if linear_keys else {}
 
     plan = {
@@ -1388,6 +1433,10 @@ def quantize_safetensors_checkpoint(
         "linear_layers": len(linear_keys),
         "vocab_tables": len(vocab_keys),
         "passthrough_tensors": len(passthrough_keys),
+        "linear_params": linear_params,
+        "vocab_params": vocab_params,
+        "passthrough_params": passthrough_params,
+        "passthrough_original_bytes": passthrough_original_bytes,
         "rate_bpw_map": {canonical_name_map[k]: n16 / 16.0 for k, n16 in rate_map.items()},
     }
     if dry_run:
@@ -1397,14 +1446,26 @@ def quantize_safetensors_checkpoint(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     out_tensors: Dict[str, np.ndarray] = {}
+    raw_passthrough: Dict[str, Tuple[Path, str, Tuple[int, ...], int, int]] = {}
     layer_reports: List[Dict[str, Any]] = []
+
+    def _register_raw_passthrough(k: str) -> None:
+        sf, entry, data_offset = tensor_index[k]
+        start, end = entry["data_offsets"]
+        raw_passthrough[k] = (
+            sf,
+            str(entry["dtype"]),
+            tuple(int(d) for d in entry["shape"]),
+            int(data_offset + start),
+            int(end - start),
+        )
 
     for idx, k in enumerate(linear_keys):
         canon_k = canonical_name_map[k]
         base = canon_k[:-7] if canon_k.endswith(".weight") else canon_k
         prefix = f"{base}.kroq"
         res = quantize_linear_matrix(
-            weights[k],
+            _load_one(k),
             prefix=prefix,
             n16=rate_map[k],
             state_bits=sb,
@@ -1445,7 +1506,7 @@ def quantize_safetensors_checkpoint(
             base = k[:-7] if k.endswith(".weight") else k
             prefix = f"{base}.kroq_zipf"
             zt, zmeta = quantize_zipf_matrix(
-                weights[k],
+                _load_one(k),
                 prefix=prefix,
                 hadamard_dim=h_dim,
                 seed=1000 + idx,
@@ -1453,13 +1514,18 @@ def quantize_safetensors_checkpoint(
             out_tensors.update(zt)
             zipf_reports.append(zmeta)
         else:
-            out_tensors[k] = weights[k]
+            _register_raw_passthrough(k)
 
     for k in passthrough_keys:
-        out_tensors[k] = weights[k]
+        _register_raw_passthrough(k)
 
     out_st = out_dir / "model.safetensors"
-    save_file(out_tensors, str(out_st), metadata={"format": "kroq", "kroq_version": "1.0"})
+    save_safetensors_mixed(
+        out_st,
+        out_tensors,
+        raw_passthrough=raw_passthrough,
+        metadata={"format": "kroq", "kroq_version": "1.0"},
+    )
 
     verify_res = verify_checkpoint_0ulp(out_st) if verify_0ulp else None
     manifest = {

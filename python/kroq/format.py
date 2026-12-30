@@ -666,6 +666,163 @@ def load_safetensors_file(path: str | Path) -> Dict[str, np.ndarray]:
     return out
 
 
+_NP_TO_SAFETENSORS_DTYPE: Dict[np.dtype, str] = {
+    np.dtype("<f8"): "F64",
+    np.dtype("<f4"): "F32",
+    np.dtype("<f2"): "F16",
+    np.dtype("<i8"): "I64",
+    np.dtype("<i4"): "I32",
+    np.dtype("<i2"): "I16",
+    np.dtype("i1"): "I8",
+    np.dtype("<u8"): "U64",
+    np.dtype("<u4"): "U32",
+    np.dtype("<u2"): "U16",
+    np.dtype("u1"): "U8",
+    np.dtype("?"): "BOOL",
+}
+
+
+def decode_safetensors_raw_tensor(
+    raw: bytes, dtype: str, shape: Tuple[int, ...], *, path: str | Path = "<memory>", key: str = ""
+) -> np.ndarray:
+    """Decode raw safetensors payload bytes for a single tensor (including BF16/FP8)."""
+    n_elem = int(np.prod(shape, dtype=np.int64)) if shape else 1
+    if dtype == "BF16":
+        if len(raw) != n_elem * 2:
+            raise ValueError(f"{path}: BF16 tensor {key!r} byte length mismatch")
+        u16 = np.frombuffer(raw, dtype="<u2").astype(np.uint32)
+        return (u16 << np.uint32(16)).view(np.float32).reshape(shape).copy()
+    if dtype == "F8_E4M3":
+        from .dequant import _E4M3_LUT
+
+        if len(raw) != n_elem:
+            raise ValueError(f"{path}: F8_E4M3 tensor {key!r} byte length mismatch")
+        return _E4M3_LUT[np.frombuffer(raw, dtype=np.uint8)].astype(np.float32).reshape(shape).copy()
+    if dtype in _SAFETENSORS_NP_DTYPES:
+        np_dt = np.dtype(_SAFETENSORS_NP_DTYPES[dtype])
+        if len(raw) != n_elem * np_dt.itemsize:
+            raise ValueError(f"{path}: tensor {key!r} byte length mismatch for {dtype}")
+        return np.frombuffer(raw, dtype=np_dt).reshape(shape).copy()
+    raise ValueError(f"{path}: unsupported safetensors dtype {dtype!r} for {key!r}")
+
+
+def load_safetensors_tensor(
+    path: str | Path,
+    key: str,
+    entry: Dict[str, Any],
+    data_offset: int,
+) -> np.ndarray:
+    """Load and decode a single tensor from a safetensors file using pre-parsed header metadata."""
+    dtype = str(entry["dtype"])
+    shape = tuple(int(d) for d in entry["shape"])
+    start, end = entry["data_offsets"]
+    if start < 0 or end < start:
+        raise ValueError(f"{path}: invalid data_offsets [{start}, {end}) for {key!r}")
+    with Path(path).open("rb") as f:
+        f.seek(data_offset + start)
+        raw = f.read(end - start)
+    if len(raw) != end - start:
+        raise ValueError(
+            f"{path}: truncated tensor {key!r}: expected {end - start} bytes, read {len(raw)}"
+        )
+    return decode_safetensors_raw_tensor(raw, dtype, shape, path=path, key=key)
+
+
+def save_safetensors_mixed(
+    out_path: str | Path,
+    np_tensors: Dict[str, np.ndarray],
+    raw_passthrough: Optional[Dict[str, Tuple[Path, str, Tuple[int, ...], int, int]]] = None,
+    metadata: Optional[Dict[str, str]] = None,
+    chunk_bytes: int = 16 * 1024 * 1024,
+) -> None:
+    """Write a safetensors file combining NumPy tensors and zero-conversion raw passthrough slices.
+
+    ``raw_passthrough`` maps ``key -> (src_path, dtype_str, shape_tuple, abs_byte_offset, nbytes)``.
+    Passthrough tensors (e.g. BF16/FP8 norms, embeddings, or 3D packed MoE experts) are streamed
+    directly from disk in their original dtype without ever expanding to FP32 in RAM.
+    """
+    raw_map = raw_passthrough or {}
+    overlap = set(np_tensors.keys()) & set(raw_map.keys())
+    if overlap:
+        raise ValueError(f"Duplicate keys between np_tensors and raw_passthrough: {sorted(overlap)[:5]}")
+
+    header: Dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+
+    offset = 0
+    np_plan: List[Tuple[str, np.ndarray]] = []
+    for k in sorted(np_tensors.keys()):
+        arr = np.ascontiguousarray(np_tensors[k])
+        dt = arr.dtype.newbyteorder("<") if arr.dtype.itemsize > 1 else arr.dtype
+        if arr.dtype != dt:
+            arr = np.ascontiguousarray(arr.astype(dt))
+        st_dtype = _NP_TO_SAFETENSORS_DTYPE.get(arr.dtype)
+        if st_dtype is None:
+            raise ValueError(f"Unsupported NumPy dtype {arr.dtype!r} for safetensors key {k!r}")
+        nbytes = int(arr.nbytes)
+        header[k] = {
+            "dtype": st_dtype,
+            "shape": [int(d) for d in arr.shape],
+            "data_offsets": [offset, offset + nbytes],
+        }
+        np_plan.append((k, arr))
+        offset += nbytes
+
+    out = Path(out_path)
+    out_resolved = out.resolve()
+    raw_items = sorted(
+        raw_map.items(),
+        key=lambda kv: (str(kv[1][0]), int(kv[1][3]), kv[0]),
+    )
+    raw_plan: List[Tuple[str, Path, int, int]] = []
+    for k, (src_path, st_dtype, shape, abs_off, nbytes) in raw_items:
+        src_p = Path(src_path)
+        if src_p.resolve() == out_resolved:
+            raise ValueError(f"Refusing to overwrite source safetensors shard in-place: {out}")
+        header[k] = {
+            "dtype": str(st_dtype),
+            "shape": [int(d) for d in shape],
+            "data_offsets": [offset, offset + int(nbytes)],
+        }
+        raw_plan.append((k, src_p, int(abs_off), int(nbytes)))
+        offset += int(nbytes)
+
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (-len(header_bytes)) % 8
+    if pad:
+        header_bytes += b" " * pad
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("wb") as fout:
+        fout.write(struct.pack("<Q", len(header_bytes)))
+        fout.write(header_bytes)
+        for _k, arr in np_plan:
+            fout.write(arr.tobytes(order="C"))
+        cur_path: Optional[Path] = None
+        cur_fh: Any = None
+        try:
+            for k, src_path, abs_off, nbytes in raw_plan:
+                if cur_path != src_path:
+                    if cur_fh is not None:
+                        cur_fh.close()
+                    cur_fh = src_path.open("rb")
+                    cur_path = src_path
+                cur_fh.seek(abs_off)
+                remaining = nbytes
+                while remaining > 0:
+                    buf = cur_fh.read(min(remaining, chunk_bytes))
+                    if not buf:
+                        raise ValueError(
+                            f"{src_path}: unexpected EOF copying passthrough tensor {k!r}"
+                        )
+                    fout.write(buf)
+                    remaining -= len(buf)
+        finally:
+            if cur_fh is not None:
+                cur_fh.close()
+
+
 def tensor_core_perm_256() -> Tuple[np.ndarray, np.ndarray]:
     """Return normative 16x16 tensor-core tile permutation (perm_a, perm_i) as uint8[256].
 
