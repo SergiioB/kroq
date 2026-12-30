@@ -70,6 +70,8 @@ def pack_bit1_signs(signs_pm1: np.ndarray) -> np.ndarray:
 
 _FP16_MIN_NORMAL = float(2.0 ** -14)
 _FP16_MAX = float(65504.0)
+# Reciprocal bound: 1 / in_scales must stay >= 2^-14 (normal FP16, never subnormal/FTZ).
+_FP16_INSCALE_MAX = float(2.0 ** 14)
 
 
 def _fp16_row_scales(w_in: np.ndarray, prefix: str = "svh") -> Tuple[np.ndarray, np.ndarray]:
@@ -283,7 +285,7 @@ def quantize_tiles_trellis(
     # Joint circular seam refinement: re-encode the cyclic window (tail K steps + head K steps)
     # with a wide beam and fixed surrounding bits so the head and tail states are optimized
     # together, eliminating the residual boundary MSE bias from beam pruning.
-    states = _circular_seam_refine(tiles, states, kts, state_bits, lut)
+    states = _circular_seam_refine(tiles, states, kts, state_bits, lut, beam_width=bw)
     packed = pack_tiles_n16(states, n16)
     recon = unpack_batch_n16(packed, state_bits=state_bits, n16=n16)["f32"]
     return packed, recon
@@ -298,8 +300,16 @@ def _circular_seam_refine(
     *,
     beam_width: int = 128,
     sweeps: int = 2,
+    chunk_m: int = 1024,
 ) -> np.ndarray:
-    """Jointly re-encode a cyclic seam window (tail K + head K steps) with fixed boundary bits."""
+    """Jointly re-encode a cyclic seam window (tail K + head K steps) with fixed boundary bits.
+
+    Tiles are processed in bounded chunks so a 4096x4096 layer (M=65,536 tiles) uses tens of MB
+    of transient RAM instead of multi-GB beam tables. The caller's ``beam_width`` (safely capped
+    at 128) drives the primary search; a bounded rescue search (<= 256 beams) is attempted only
+    for tiles whose primary candidate fails the ``new_cost <= old_cost`` guard. A tile's
+    transitions are overwritten only when the resulting cyclic-window cost does not increase.
+    """
     m = tiles.shape[0]
     t_len = TILE_LEN
     mask = np.uint32((1 << state_bits) - 1)
@@ -310,71 +320,150 @@ def _circular_seam_refine(
         m_tail += 1
     k_win = min(t_len // 4, max(12, 2 * m_tail))
     f_term = k_win
-
-    def states_from_dseq(dseq: np.ndarray) -> np.ndarray:
-        st = np.zeros((m, t_len), dtype=np.uint32)
-        cs = np.zeros(m, dtype=np.uint32)
-        for t in range(t_len):
-            kt = kts[t]
-            cs = ((cs << np.uint32(kt)) | (dseq[t] & np.uint32((1 << kt) - 1))) & mask
-        for t in range(t_len):
-            kt = kts[t]
-            cs = ((cs << np.uint32(kt)) | (dseq[t] & np.uint32((1 << kt) - 1))) & mask
-            st[:, t] = cs
-        return st
-
-    dseq = np.empty((t_len, m), dtype=np.uint32)
-    for t in range(t_len):
-        dseq[t] = states[:, t] & np.uint32((1 << kts[t]) - 1)
     seq = [t % t_len for t in range(t_len - k_win, t_len)] + list(range(k_win))
-    rows = np.arange(m)[:, None]
+    seq_len = len(seq)
+    bw = max(1, min(int(beam_width), 128))
+    rescue_bw = min(max(bw, 256), 256)
+    out = np.empty_like(states, dtype=np.uint32)
+    if m == 0:
+        return out
 
-    for _ in range(max(sweeps, 1)):
-        start_state = states[:, (t_len - k_win - 1) % t_len].copy()
+    max_kt = max(kts)
+    dseq_dtype = np.uint8 if max_kt <= 8 else np.uint32
+    max_c = 1 << max_kt
+    search_max = max(bw, rescue_bw)
+    eff_chunk = max(
+        1,
+        min(
+            int(chunk_m),
+            1_000_000 // max(1, search_max * max(seq_len, max_c)),
+        ),
+    )
+
+    def _beam_rows(
+        t_rows: np.ndarray,
+        st_rows: np.ndarray,
+        ds_rows: np.ndarray,
+        bw_sel: int,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cm = t_rows.shape[0]
+        row_grid = np.arange(cm)[:, None]
+        row_idx = np.arange(cm)
+        start_state = st_rows[:, (t_len - k_win - 1) % t_len].copy()
         bs = start_state[:, None].copy()
-        bc = np.zeros((m, 1), dtype=np.float32)
-        par = np.zeros((len(seq), m, beam_width), dtype=np.int16)
-        hs = np.zeros((len(seq), m, beam_width), dtype=np.uint32)
+        bc = np.zeros((cm, 1), dtype=np.float32)
+        par = np.zeros((seq_len, cm, bw_sel), dtype=np.int16)
+        hs = np.zeros((seq_len, cm, bw_sel), dtype=np.uint32)
         for si, t in enumerate(seq):
             kt = kts[t]
             c_len = 1 << kt
             ch = np.arange(c_len, dtype=np.uint32)
             b_cur = bs.shape[1]
             cst = ((bs[:, :, None] << np.uint32(kt)) | ch[None, None, :]) & mask
-            diff = lut[cst] - tiles[:, t : t + 1, None]
+            diff = lut[cst] - t_rows[:, t : t + 1, None]
             cc = bc[:, :, None] + diff * diff
-            fc = cc.reshape(m, b_cur * c_len)
-            fs = cst.reshape(m, b_cur * c_len)
-            kk = min(beam_width, b_cur * c_len)
+            fc = cc.reshape(cm, b_cur * c_len)
+            fs = cst.reshape(cm, b_cur * c_len)
+            kk = min(bw_sel, b_cur * c_len)
             if kk < b_cur * c_len:
                 ti = np.argpartition(fc, kk - 1, axis=1)[:, :kk]
             else:
-                ti = np.broadcast_to(np.arange(kk)[None, :], (m, kk))
-            bc = fc[rows, ti]
-            bs = fs[rows, ti]
+                ti = np.broadcast_to(np.arange(kk)[None, :], (cm, kk))
+            bc = fc[row_grid, ti]
+            bs = fs[row_grid, ti]
             par[si, :, :kk] = (ti // c_len).astype(np.int16)
             hs[si, :, :kk] = bs
-        # Terminal fixed continuation steps score states affected by the chosen head transitions.
         cost = np.zeros_like(bc)
         cs = bs.copy()
         for fj in range(f_term):
             t = (k_win + fj) % t_len
             kt = kts[t]
-            dd = (dseq[t] & np.uint32((1 << kt) - 1))[:, None]
+            dd = (
+                ds_rows[t] & np.uint32((1 << kt) - 1)
+            ).astype(np.uint32)[:, None]
             cs = ((cs << np.uint32(kt)) | dd) & mask
-            diff = lut[cs] - tiles[:, t : t + 1]
+            diff = lut[cs] - t_rows[:, t : t + 1]
             cost += diff * diff
-        cur = np.argmin(bc + cost, axis=1)
-        ws = np.zeros((len(seq), m), dtype=np.uint32)
+        new_cost = bc + cost
+        cur = np.argmin(new_cost, axis=1)
+        ws = np.zeros((seq_len, cm), dtype=np.uint32)
         cb = cur.copy()
-        for si in range(len(seq) - 1, -1, -1):
-            ws[si] = hs[si, np.arange(m), cb]
-            cb = par[si, np.arange(m), cb]
+        for si in range(seq_len - 1, -1, -1):
+            ws[si] = hs[si, row_idx, cb]
+            cb = par[si, row_idx, cb]
+
+        old_cs = start_state.copy()
+        old_cost = np.zeros(cm, dtype=np.float32)
+        for t in seq:
+            kt = kts[t]
+            d_old = (
+                ds_rows[t] & np.uint32((1 << kt) - 1)
+            ).astype(np.uint32)
+            old_cs = ((old_cs << np.uint32(kt)) | d_old) & mask
+            diff = lut[old_cs] - t_rows[:, t]
+            old_cost += diff * diff
+        for fj in range(f_term):
+            t = (k_win + fj) % t_len
+            kt = kts[t]
+            d_old = (
+                ds_rows[t] & np.uint32((1 << kt) - 1)
+            ).astype(np.uint32)
+            old_cs = ((old_cs << np.uint32(kt)) | d_old) & mask
+            diff = lut[old_cs] - t_rows[:, t]
+            old_cost += diff * diff
+        cand = np.empty((seq_len, cm), dtype=np.uint32)
         for si, t in enumerate(seq):
             kt = kts[t]
-            dseq[t] = ws[si] & np.uint32((1 << kt) - 1)
-        states = states_from_dseq(dseq)
-    return states
+            cand[si] = ws[si] & np.uint32((1 << kt) - 1)
+        return cand, new_cost[row_idx, cur], old_cost
+
+    for lo in range(0, m, eff_chunk):
+        hi = min(m, lo + eff_chunk)
+        cm = hi - lo
+        t_chunk = tiles[lo:hi]
+        st_chunk = states[lo:hi].astype(np.uint32, copy=True)
+        dseq = np.empty((t_len, cm), dtype=dseq_dtype)
+        for t in range(t_len):
+            kt = kts[t]
+            dseq[t] = (st_chunk[:, t] & np.uint32((1 << kt) - 1)).astype(dseq_dtype)
+
+        for _ in range(max(sweeps, 1)):
+            cand, new_sel_cost, old_cost = _beam_rows(t_chunk, st_chunk, dseq, bw)
+            keep = new_sel_cost <= old_cost
+            upd_rows = np.nonzero(keep)[0]
+            upd_cand = cand[:, keep]
+            if rescue_bw > bw:
+                bad = np.nonzero(~keep)[0]
+                if bad.size:
+                    cand2, new2, old2 = _beam_rows(
+                        t_chunk[bad], st_chunk[bad], dseq[:, bad], rescue_bw
+                    )
+                    keep2 = new2 <= old2
+                    if np.any(keep2):
+                        upd_rows = np.concatenate([upd_rows, bad[keep2]])
+                        upd_cand = np.concatenate(
+                            [upd_cand, cand2[:, keep2]], axis=1
+                        )
+            if upd_rows.size:
+                for si, t in enumerate(seq):
+                    kt = kts[t]
+                    bitmask = np.uint32((1 << kt) - 1)
+                    dseq[t, upd_rows] = (upd_cand[si] & bitmask).astype(dseq_dtype)
+
+            # Recompute circular-consistent states for this chunk from the updated transitions.
+            cs = np.zeros(cm, dtype=np.uint32)
+            for t in range(t_len):
+                kt = kts[t]
+                d = (dseq[t] & np.uint32((1 << kt) - 1)).astype(np.uint32)
+                cs = ((cs << np.uint32(kt)) | d) & mask
+            for t in range(t_len):
+                kt = kts[t]
+                d = (dseq[t] & np.uint32((1 << kt) - 1)).astype(np.uint32)
+                cs = ((cs << np.uint32(kt)) | d) & mask
+                st_chunk[:, t] = cs
+        out[lo:hi] = st_chunk
+    return out
+
 
 def allocate_mckp_1_8_rates(
     layer_sensitivities: Dict[str, Tuple[int, float]],
@@ -692,10 +781,11 @@ def quantize_linear_matrix(
                 raise ValueError(f"{prefix}: non-finite in_scales rejected fail-closed")
             if np.any(sc_in <= 0.0):
                 raise ValueError(f"{prefix}: non-positive in_scales rejected fail-closed")
-            # Clamp to FP16-safe positive bounds so suh_f16 and its reciprocal never overflow.
+            # Clamp to FP16-safe positive bounds so suh_f16 and its reciprocal stay normal FP16
+            # (in_scales <= 2^14 guarantees 1 / in_scales >= 2^-14, never subnormal/FTZ).
             in_sc_pad = np.ones(k_pad, dtype=np.float32)
             in_sc_pad[:k_in] = np.clip(
-                sc_in, np.float32(_FP16_MIN_NORMAL), np.float32(_FP16_MAX)
+                sc_in, np.float32(_FP16_MIN_NORMAL), np.float32(_FP16_INSCALE_MAX)
             )
         else:
             in_sc_pad = np.ones(k_pad, dtype=np.float32)

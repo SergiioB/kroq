@@ -27,11 +27,9 @@ dependencies = [
 [project.optional-dependencies]
 torch = [
     "torch>=2.1",
-    "safetensors>=0.4",
 ]
 dev = [
     "pytest>=8.0",
-    "safetensors>=0.4",
 ]
 
 [project.scripts]

@@ -722,6 +722,7 @@ def test_fp16_in_scales_and_nonfinite_guards() -> None:
         assert np.all(np.isfinite(res.recon_f32))
         suh_f16 = res.suh.view(np.float16).astype(np.float32)
         assert np.all(np.isfinite(suh_f16)) and np.all(suh_f16 != 0.0)
+        assert np.all(np.abs(suh_f16) >= 2.0**-14), "suh must stay normal FP16 (no subnormal/FTZ)"
         assert np.isfinite(res.sqnr_db)
 
     ok, reason = check_backward_fisher_dy_valid(
@@ -871,3 +872,173 @@ def test_verify_and_inspect_fail_closed_on_corrupt_checkpoints(tmp_path: Path) -
             inspect_path(ph, allow_legacy_compat=False)
         with pytest.raises(ValueError, match="header|truncated|48"):
             inspect_main([str(ph), "--strict"])
+
+
+def test_inspect_strict_rejects_file_level_truncation(tmp_path: Path) -> None:
+    """Truncating a .safetensors file mid-.stream or mid-.tier_i.payload fails closed."""
+    from kroq.format import read_safetensors_header
+
+    rng = np.random.default_rng(2026)
+    raw_st = tmp_path / "raw_trunc.safetensors"
+    save_file(
+        {
+            "model.layers.0.mlp.up_proj.weight": rng.standard_normal((64, 256)).astype(np.float32) * 0.04,
+            "model.embed_tokens.weight": rng.standard_normal((128, 256)).astype(np.float32) * 0.02,
+        },
+        str(raw_st),
+    )
+    out_dir = tmp_path / "valid_trunc"
+    quantize_safetensors_checkpoint(
+        raw_st, out_dir, tier="3.0", zipf_mckp=True, fold_zero_bytes=False, verify_0ulp=True
+    )
+    valid_st = out_dir / "model.safetensors"
+    blob = valid_st.read_bytes()
+    meta, data_off = read_safetensors_header(valid_st)
+
+    lin_pref = "model.layers.0.mlp.up_proj.kroq"
+    zipf_pref = "model.embed_tokens.kroq_zipf"
+    for key, tag in ((f"{lin_pref}.stream", "stream"), (f"{zipf_pref}.tier_0.payload", "tier0")):
+        st, en = meta[key]["data_offsets"]
+        cut = data_off + st + max(1, (en - st) // 2)
+        assert cut < data_off + en <= len(blob)
+        trunc = tmp_path / f"truncated_{tag}.safetensors"
+        trunc.write_bytes(blob[:cut])
+        with pytest.raises(ValueError, match="truncated|exceeds|file size"):
+            inspect_path(trunc, allow_legacy_compat=False)
+        with pytest.raises(ValueError, match="truncated|exceeds|file size"):
+            inspect_main([str(trunc), "--strict"])
+
+
+def test_inspect_strict_rejects_bad_json_dtype_and_krz1_row_tier(tmp_path: Path) -> None:
+    """Strict inspect validates JSON dtype/shape and KRZ1 row_tier/block_prefix norms."""
+    from safetensors.numpy import load_file
+    from kroq.format import ZFLAG_ROW_TIER_NIBBLE4, parse_zipf_header
+
+    rng = np.random.default_rng(4321)
+    raw_st = tmp_path / "raw_dtype.safetensors"
+    save_file(
+        {
+            "model.layers.0.mlp.up_proj.weight": rng.standard_normal((64, 256)).astype(np.float32) * 0.04,
+            "model.embed_tokens.weight": rng.standard_normal((128, 256)).astype(np.float32) * 0.02,
+        },
+        str(raw_st),
+    )
+    out_dir = tmp_path / "valid_dtype"
+    quantize_safetensors_checkpoint(
+        raw_st, out_dir, tier="3.0", zipf_mckp=True, fold_zero_bytes=False, verify_0ulp=True
+    )
+    valid_st = out_dir / "model.safetensors"
+    base = load_file(str(valid_st))
+    lin_pref = "model.layers.0.mlp.up_proj.kroq"
+    zipf_pref = "model.embed_tokens.kroq_zipf"
+
+    def _save(mut: dict[str, np.ndarray], name: str) -> Path:
+        p = tmp_path / name
+        save_file(mut, str(p))
+        return p
+
+    # Wrong dtype F16 for .svh (JSON says F16, expected U16).
+    m = dict(base)
+    m[f"{lin_pref}.svh"] = m[f"{lin_pref}.svh"].view(np.float16)
+    p = _save(m, "svh_f16.safetensors")
+    with pytest.raises(ValueError, match="svh|dtype|U16"):
+        inspect_path(p, allow_legacy_compat=False)
+    with pytest.raises(ValueError, match="svh|dtype|U16"):
+        inspect_main([str(p), "--strict"])
+    with pytest.raises(ValueError, match="svh|dtype|uint16|U16"):
+        verify_checkpoint_0ulp(p, allow_legacy_compat=False)
+
+    # Wrong dtype U8 for .header (JSON says U8, expected U32[12]).
+    m = dict(base)
+    m[f"{lin_pref}.header"] = m[f"{lin_pref}.header"].view(np.uint8)
+    p = _save(m, "header_u8.safetensors")
+    with pytest.raises(ValueError, match="header|dtype|U32"):
+        inspect_path(p, allow_legacy_compat=False)
+    with pytest.raises(ValueError, match="header|dtype|U32"):
+        inspect_main([str(p), "--strict"])
+    with pytest.raises(ValueError, match="header|dtype|uint32|U32"):
+        verify_checkpoint_0ulp(p, allow_legacy_compat=False)
+
+    # Truncated KRZ1 .row_tier and .row_tier_block_prefix fail closed.
+    zh = parse_zipf_header(base[f"{zipf_pref}.header"], allow_legacy_compat=False)
+    assert zh.z_flags & ZFLAG_ROW_TIER_NIBBLE4
+    m = dict(base)
+    m[f"{zipf_pref}.row_tier"] = m[f"{zipf_pref}.row_tier"][:-1].copy()
+    p = _save(m, "row_tier_trunc.safetensors")
+    with pytest.raises(ValueError, match="row_tier"):
+        inspect_path(p, allow_legacy_compat=False)
+    with pytest.raises(ValueError, match="row_tier"):
+        inspect_main([str(p), "--strict"])
+    with pytest.raises(ValueError, match="row_tier|tier_offsets|row span"):
+        verify_checkpoint_0ulp(p, allow_legacy_compat=False)
+
+    m = dict(base)
+    m[f"{zipf_pref}.row_tier_block_prefix"] = m[f"{zipf_pref}.row_tier_block_prefix"][:-1].copy()
+    p = _save(m, "bp_trunc.safetensors")
+    with pytest.raises(ValueError, match="row_tier_block_prefix"):
+        inspect_path(p, allow_legacy_compat=False)
+
+    # .suh_f16 / .suh_bit1 aliases remain accepted consistently by verify and strict inspect.
+    m = dict(base)
+    m[f"{lin_pref}.suh_f16"] = m.pop(f"{lin_pref}.suh")
+    p = _save(m, "suh_alias.safetensors")
+    assert inspect_path(p, allow_legacy_compat=False)["linear_layers"] == 1
+    assert verify_checkpoint_0ulp(p, allow_legacy_compat=False)["linear_layers"] == 1
+
+
+def test_circular_seam_refine_chunked_m_gt_1024_beam_width() -> None:
+    """Chunked _circular_seam_refine handles M > 1024 with caller beam_width and no cost regression."""
+    from kroq.format import step_bits_n16
+    from kroq.quant import _circular_seam_refine
+
+    rng = np.random.default_rng(31415)
+    m = 1100  # > chunk_m=1024 forces multiple chunks
+    n16 = 48
+    tiles = rng.standard_normal((m, 256)).astype(np.float32)
+    kts = [step_bits_n16(n16, t) for t in range(256)]
+    mask = np.uint32((1 << 16) - 1)
+
+    dseq = np.empty((256, m), dtype=np.uint32)
+    for t, kt in enumerate(kts):
+        dseq[t] = rng.integers(0, 1 << kt, size=m, dtype=np.uint32)
+    states = np.zeros((m, 256), dtype=np.uint32)
+    cs = np.zeros(m, dtype=np.uint32)
+    for t in range(256):
+        kt = kts[t]
+        cs = ((cs << np.uint32(kt)) | dseq[t]) & mask
+    for t in range(256):
+        kt = kts[t]
+        cs = ((cs << np.uint32(kt)) | dseq[t]) & mask
+        states[:, t] = cs
+    states_before = states.copy()
+
+    lut = build_lut_f32(16, LUT_CUBIC02)
+    refined = _circular_seam_refine(tiles, states, kts, 16, lut, beam_width=16, sweeps=2)
+    assert np.array_equal(states, states_before)
+    assert refined.shape == states.shape and refined.dtype == np.uint32
+    assert np.all(refined < (1 << 16))
+
+    # Rows are independent: chunked full output matches a single-chunk subset call.
+    subset = _circular_seam_refine(tiles[:64], states[:64], kts, 16, lut, beam_width=16, sweeps=2)
+    assert np.array_equal(refined[:64], subset)
+
+    # Guard: refined cyclic-window cost never exceeds the pre-refinement cost.
+    cum_bits = 0
+    m_tail = 0
+    while m_tail < 256 and cum_bits < 16:
+        cum_bits += kts[m_tail]
+        m_tail += 1
+    k_win = min(256 // 4, max(12, 2 * m_tail))
+    window_steps = [t % 256 for t in range(256 - k_win, 256)] + list(range(k_win))
+    term_steps = [(k_win + fj) % 256 for fj in range(k_win)]
+    steps = window_steps + term_steps
+
+    def _window_cost(st: np.ndarray) -> np.ndarray:
+        total = np.zeros(st.shape[0], dtype=np.float32)
+        for t in steps:
+            total += (lut[st[:, t]] - tiles[:, t]) ** 2
+        return total
+
+    old_cost = _window_cost(states_before)
+    new_cost = _window_cost(refined)
+    assert np.all(new_cost <= old_cost + 1e-4)
