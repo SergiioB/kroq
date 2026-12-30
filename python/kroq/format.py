@@ -553,15 +553,7 @@ def normalize_canonical_layer_name(
     """
     if ".self_attn.g_proj" not in name:
         return name
-    cand = name.replace(".self_attn.g_proj", ".self_attn.gate_proj")
-    if known_source_keys is None:
-        return cand
-    ks = set(known_source_keys)
-    cand_w = cand if cand.endswith(".weight") else f"{cand}.weight"
-    orig_w = name if name.endswith(".weight") else f"{name}.weight"
-    if (cand_w in ks) or (orig_w not in ks):
-        return cand
-    return name
+    return name.replace(".self_attn.g_proj", ".self_attn.gate_proj")
 
 
 def read_safetensors_header(path: str | Path) -> Tuple[Dict[str, Any], int]:
@@ -582,11 +574,86 @@ def read_safetensors_header(path: str | Path) -> Tuple[Dict[str, Any], int]:
 
 def read_safetensors_tensor_slice(path: str | Path, meta: Dict[str, Any], data_offset: int, key: str) -> bytes:
     """Read raw bytes of a single small tensor (e.g., 48 B KRQ1 header) without loading the shard."""
+    if key not in meta:
+        raise KeyError(f"{path}: missing safetensors tensor key {key!r}")
     entry = meta[key]
     start, end = entry["data_offsets"]
+    if start < 0 or end < start:
+        raise ValueError(f"{path}: invalid data_offsets [{start}, {end}) for {key!r}")
     with Path(path).open("rb") as f:
         f.seek(data_offset + start)
-        return f.read(end - start)
+        raw = f.read(end - start)
+    if len(raw) != end - start:
+        raise ValueError(
+            f"{path}: truncated tensor {key!r}: expected {end - start} bytes, read {len(raw)}"
+        )
+    return raw
+
+
+_SAFETENSORS_NP_DTYPES: Dict[str, str] = {
+    "F64": "<f8",
+    "F32": "<f4",
+    "F16": "<f2",
+    "I64": "<i8",
+    "I32": "<i4",
+    "I16": "<i2",
+    "I8": "i1",
+    "U64": "<u8",
+    "U32": "<u4",
+    "U16": "<u2",
+    "U8": "u1",
+    "BOOL": "?",
+}
+
+
+def load_safetensors_file(path: str | Path) -> Dict[str, np.ndarray]:
+    """Load all tensors from a safetensors file, cleanly decoding BF16/FP8 with zero extra deps.
+
+    ``safetensors.numpy.load_file`` raises ``TypeError: data type 'bfloat16' not understood`` on
+    standard Hugging Face BF16 checkpoints because NumPy has no native bfloat16 dtype. This reader
+    parses the safetensors JSON header directly and decodes BF16 raw bytes as
+    ``(uint16.astype(uint32) << 16).view(float32)``; FP8 E4M3FN uses the exact LUT in ``dequant``.
+    """
+    meta, data_offset = read_safetensors_header(path)
+    out: Dict[str, np.ndarray] = {}
+    with Path(path).open("rb") as f:
+        for key, entry in meta.items():
+            if key == "__metadata__":
+                continue
+            if not isinstance(entry, dict) or "dtype" not in entry or "shape" not in entry:
+                raise ValueError(f"{path}: malformed safetensors entry for {key!r}")
+            dtype = str(entry["dtype"])
+            shape = tuple(int(d) for d in entry["shape"])
+            start, end = entry["data_offsets"]
+            if start < 0 or end < start:
+                raise ValueError(f"{path}: invalid data_offsets [{start}, {end}) for {key!r}")
+            f.seek(data_offset + start)
+            raw = f.read(end - start)
+            if len(raw) != end - start:
+                raise ValueError(
+                    f"{path}: truncated tensor {key!r}: expected {end - start} bytes, read {len(raw)}"
+                )
+            if dtype == "BF16":
+                if (end - start) != int(np.prod(shape, dtype=np.int64)) * 2:
+                    raise ValueError(f"{path}: BF16 tensor {key!r} byte length mismatch")
+                u16 = np.frombuffer(raw, dtype="<u2").astype(np.uint32)
+                arr = (u16 << np.uint32(16)).view(np.float32).reshape(shape).copy()
+            elif dtype == "F8_E4M3":
+                from .dequant import _E4M3_LUT
+
+                if (end - start) != int(np.prod(shape, dtype=np.int64)):
+                    raise ValueError(f"{path}: F8_E4M3 tensor {key!r} byte length mismatch")
+                arr = _E4M3_LUT[np.frombuffer(raw, dtype=np.uint8)].astype(np.float32).reshape(shape).copy()
+            elif dtype in _SAFETENSORS_NP_DTYPES:
+                np_dt = np.dtype(_SAFETENSORS_NP_DTYPES[dtype])
+                n_elem = int(np.prod(shape, dtype=np.int64)) if shape else 1
+                if (end - start) != n_elem * np_dt.itemsize:
+                    raise ValueError(f"{path}: tensor {key!r} byte length mismatch for {dtype}")
+                arr = np.frombuffer(raw, dtype=np_dt).reshape(shape).copy()
+            else:
+                raise ValueError(f"{path}: unsupported safetensors dtype {dtype!r} for {key!r}")
+            out[key] = arr
+    return out
 
 
 def tensor_core_perm_256() -> Tuple[np.ndarray, np.ndarray]:

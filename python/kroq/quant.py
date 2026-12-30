@@ -31,6 +31,7 @@ from .format import (
     FLAG_MOE_4K_SLAB,
     FLAG_SUH_IS_FP16,
     FLAG_USE_H128_OUT,
+    FLAG_USED_FP16_SQ,
     FLAG_ZEROSLM_3600,
     KRZ1_FLAG_REAL_TRELLIS,
     TIERS,
@@ -45,6 +46,7 @@ from .format import (
     build_zipf_header,
     compute_moe_4k_slab_layout,
     is_4k_aligned,
+    load_safetensors_file,
     normalize_canonical_layer_name,
     parse_header,
     parse_zipf_header,
@@ -66,6 +68,54 @@ def pack_bit1_signs(signs_pm1: np.ndarray) -> np.ndarray:
     return np.packbits(bits, bitorder="little")
 
 
+_FP16_MIN_NORMAL = float(2.0 ** -14)
+_FP16_MAX = float(65504.0)
+
+
+def _fp16_row_scales(w_in: np.ndarray, prefix: str = "svh") -> Tuple[np.ndarray, np.ndarray]:
+    """Compute FP16-safe positive per-row scales for rotated weights (clamped to normal FP16 range)."""
+    row_rms = np.sqrt(np.mean(w_in * w_in, axis=1)).astype(np.float32)
+    if not np.all(np.isfinite(row_rms)):
+        raise ValueError(f"{prefix}: non-finite row RMS (non-finite weights?)")
+    row_rms = np.clip(row_rms, np.float32(_FP16_MIN_NORMAL), np.float32(_FP16_MAX))
+    svh_f16 = row_rms.astype(np.float16)
+    if not np.all(np.isfinite(svh_f16)):
+        raise ValueError(f"{prefix}: FP16 scale overflow")
+    svh_f32 = svh_f16.astype(np.float32)
+    if np.any(svh_f32 <= 0.0):
+        raise ValueError(f"{prefix}: non-positive FP16 scale")
+    return svh_f16, svh_f32
+
+
+def _rotate_and_normalize(
+    w_scaled: np.ndarray,
+    suh_signs: np.ndarray,
+    h_in: int,
+    h_out: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Normative encoder rotation matching decoder D_svh * H_out * W_q * H_in * D_suh.
+
+    Inputs:
+      w_scaled : [n_pad, k_pad] weights pre-scaled by 1/|suh_eff| along input columns.
+      suh_signs: [k_pad] Rademacher signs folded into the input rotation.
+    Pipeline:
+      1. w_in = (w_scaled * suh_signs) @ H_in
+      2. svh  = row_rms(w_in) rounded to FP16 (applied to decoder output rows AFTER H_out in matvec)
+      3. w_norm = H_out @ (w_in / svh)  (normalize rows BEFORE applying H_out)
+    Returns (w_norm, svh_f16, svh_f32).
+    """
+    w_in = fwht_blocks_f32(w_scaled * suh_signs[None, :], h_in)
+    if not np.all(np.isfinite(w_in)):
+        raise ValueError("non-finite weights after input rotation")
+    svh_f16, svh_f32 = _fp16_row_scales(w_in)
+    w_norm = w_in / svh_f32[:, None]
+    if h_out > 1:
+        w_norm = fwht_blocks_f32(w_norm.T, h_out).T
+    if not np.all(np.isfinite(w_norm)):
+        raise ValueError("non-finite rotated weights")
+    return w_norm, svh_f16, svh_f32
+
+
 def lever_f_sign_refinement(
     w_pad: np.ndarray,
     h_in: int,
@@ -77,22 +127,18 @@ def lever_f_sign_refinement(
     n_pad, k_pad = w_pad.shape
     rng = np.random.default_rng(seed)
     best_signs = np.ones(k_pad, dtype=np.float32)
-    best_w_rot = fwht_blocks_f32(w_pad, h_in)
-    if h_out > 1:
-        best_w_rot = fwht_blocks_f32(best_w_rot.T, h_out).T
-    best_score = float(np.mean(np.max(np.abs(best_w_rot), axis=1)))
+    best_w_norm, _, _ = _rotate_and_normalize(w_pad, best_signs, h_in=h_in, h_out=h_out)
+    best_score = float(np.mean(np.max(np.abs(best_w_norm), axis=1)))
 
     for _ in range(max(n_candidates, 1)):
         cand_signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=k_pad)
-        w_rot = fwht_blocks_f32(w_pad * cand_signs[None, :], h_in)
-        if h_out > 1:
-            w_rot = fwht_blocks_f32(w_rot.T, h_out).T
-        score = float(np.mean(np.max(np.abs(w_rot), axis=1)))
+        w_norm, _, _ = _rotate_and_normalize(w_pad, cand_signs, h_in=h_in, h_out=h_out)
+        score = float(np.mean(np.max(np.abs(w_norm), axis=1)))
         if score < best_score:
             best_score = score
             best_signs = cand_signs
-            best_w_rot = w_rot
-    return best_signs, best_w_rot
+            best_w_norm = w_norm
+    return best_signs, best_w_norm
 
 
 def quantize_tiles_trellis(
@@ -102,7 +148,15 @@ def quantize_tiles_trellis(
     n_passes: int = 2,
     beam_width: int = 16,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Vectorized beam-Viterbi circular trellis encoder (0-ULP matches KRQ1 decoder).
+    """Vectorized beam-Viterbi circular tail-biting trellis encoder (0-ULP matches KRQ1 decoder).
+
+    The trellis is a closed circular ring of length 256. Decoders reconstruct each state from the
+    circular B-bit window ending at ``end_bit(n16, t)`` modulo ``16*n16``. For steps
+    ``t < m_tail`` (where ``sum_{i<=t} step_bits >= B``) that window wraps across the tile seam and
+    depends on the trailing transition bits. This encoder tracks the head transition bits and
+    re-scores every surviving beam with a true circular wrap-seam replay before selecting the
+    winner, then runs a forward circular pass from the final state so ``states[t]`` match the
+    bitstream decoded from ``packed`` bit-for-bit (eliminating the tile-boundary MSE spike).
 
     Parameters
     ----------
@@ -113,7 +167,7 @@ def quantize_tiles_trellis(
     state_bits : int
         Trellis state width B in {16, 18}.
     n_passes : int
-        Circular wrap passes (2 passes aligns tail-biting boundary state).
+        Circular wrap passes (initial head state from previous circular pass).
     beam_width : int
         Number of surviving Viterbi beam hypotheses per tile (default 16).
 
@@ -132,19 +186,29 @@ def quantize_tiles_trellis(
     bw = max(int(beam_width), 1)
     rows = np.arange(m)[:, None]
 
+    kts = [step_bits_n16(n16, t) for t in range(TILE_LEN)]
+    cum_bits = 0
+    m_tail = 0
+    while m_tail < TILE_LEN and cum_bits < state_bits:
+        cum_bits += kts[m_tail]
+        m_tail += 1
+    head_bits = cum_bits
+
     choice_cache: Dict[int, np.ndarray] = {}
     init_state = np.zeros(m, dtype=np.uint32)
     states = np.zeros((m, TILE_LEN), dtype=np.uint32)
 
     for _ in range(max(n_passes, 1)):
-        # Beam starts at init_state (0 on pass 0; tail-biting final state on pass 1)
+        # Beam starts at init_state (0 on pass 0; previous circular final state afterwards)
         beam_states = np.broadcast_to(init_state[:, None], (m, 1)).copy()  # [M, B_cur]
         beam_cost = np.zeros((m, 1), dtype=np.float32)
+        beam_head_d = np.zeros((m, 1), dtype=np.int64)
+        beam_head_cost = np.zeros((m, 1), dtype=np.float32)
         parent_idx = np.zeros((TILE_LEN, m, bw), dtype=np.int16)
         hist_states = np.zeros((TILE_LEN, m, bw), dtype=np.uint32)
 
         for t in range(TILE_LEN):
-            kt = step_bits_n16(n16, t)
+            kt = kts[t]
             if kt not in choice_cache:
                 choice_cache[kt] = np.arange(1 << kt, dtype=np.uint32)
             choices = choice_cache[kt]  # [C]
@@ -155,10 +219,19 @@ def quantize_tiles_trellis(
             cand_st = ((beam_states[:, :, None] << np.uint32(kt)) | choices[None, None, :]) & mask
             cand_val = lut[cand_st]
             diff = cand_val - tiles[:, t : t + 1, None]
-            cand_cost = beam_cost[:, :, None] + diff * diff
+            step_cost = diff * diff
+            cand_cost = beam_cost[:, :, None] + step_cost
+            if t < m_tail:
+                cand_hd = (beam_head_d[:, :, None] << np.int64(kt)) | choices[None, None, :].astype(np.int64)
+                cand_hc = beam_head_cost[:, :, None] + step_cost
+            else:
+                cand_hd = np.broadcast_to(beam_head_d[:, :, None], (m, b_cur, c_len))
+                cand_hc = np.broadcast_to(beam_head_cost[:, :, None], (m, b_cur, c_len))
 
             flat_cost = cand_cost.reshape(m, b_cur * c_len)
             flat_st = cand_st.reshape(m, b_cur * c_len)
+            flat_hd = cand_hd.reshape(m, b_cur * c_len)
+            flat_hc = cand_hc.reshape(m, b_cur * c_len)
             k_keep = min(bw, b_cur * c_len)
             if k_keep < b_cur * c_len:
                 top_idx = np.argpartition(flat_cost, k_keep - 1, axis=1)[:, :k_keep]
@@ -167,20 +240,141 @@ def quantize_tiles_trellis(
 
             beam_cost = flat_cost[rows, top_idx]
             beam_states = flat_st[rows, top_idx]
+            beam_head_d = flat_hd[rows, top_idx]
+            beam_head_cost = flat_hc[rows, top_idx]
             parent_idx[t, :, :k_keep] = (top_idx // c_len).astype(np.int16)
             hist_states[t, :, :k_keep] = beam_states
 
-        # Backtrack best surviving path
-        cur_b = np.argmin(beam_cost, axis=1)
+        # True circular wrap-seam evaluation for every surviving beam: replay head transition
+        # bits on top of the final state to score the actual circular head states.
+        c_eval = beam_states.copy()
+        hc_replay = np.zeros(beam_states.shape, dtype=np.float32)
+        rem = head_bits
+        for mt in range(m_tail):
+            km = kts[mt]
+            rem -= km
+            d_mt = ((beam_head_d >> rem) & ((1 << km) - 1)).astype(np.uint32)
+            c_eval = ((c_eval << np.uint32(km)) | d_mt) & mask
+            val_mt = lut[c_eval]
+            diff_mt = val_mt - tiles[:, mt : mt + 1]
+            hc_replay += diff_mt * diff_mt
+        total_cost = (beam_cost - beam_head_cost) + hc_replay
+        cur_b = np.argmin(total_cost, axis=1)
+        win_final_state = beam_states[np.arange(m), cur_b].copy()
+
+        # Backtrack winner transition states, then forward circular pass from final state.
+        win_states = np.zeros((m, TILE_LEN), dtype=np.uint32)
+        cb = cur_b.copy()
         for t in range(TILE_LEN - 1, -1, -1):
-            states[:, t] = hist_states[t, np.arange(m), cur_b]
-            cur_b = parent_idx[t, np.arange(m), cur_b]
+            win_states[:, t] = hist_states[t, np.arange(m), cb]
+            cb = parent_idx[t, np.arange(m), cb]
+
+        d_seq = np.empty((TILE_LEN, m), dtype=np.uint32)
+        for t in range(TILE_LEN):
+            kt = kts[t]
+            d_seq[t] = win_states[:, t] & np.uint32((1 << kt) - 1)
+        cs = win_final_state.copy()
+        for t in range(TILE_LEN):
+            kt = kts[t]
+            cs = ((cs << np.uint32(kt)) | d_seq[t]) & mask
+            states[:, t] = cs
         init_state = states[:, TILE_LEN - 1].copy()
 
+    # Joint circular seam refinement: re-encode the cyclic window (tail K steps + head K steps)
+    # with a wide beam and fixed surrounding bits so the head and tail states are optimized
+    # together, eliminating the residual boundary MSE bias from beam pruning.
+    states = _circular_seam_refine(tiles, states, kts, state_bits, lut)
     packed = pack_tiles_n16(states, n16)
     recon = unpack_batch_n16(packed, state_bits=state_bits, n16=n16)["f32"]
     return packed, recon
 
+
+def _circular_seam_refine(
+    tiles: np.ndarray,
+    states: np.ndarray,
+    kts: List[int],
+    state_bits: int,
+    lut: np.ndarray,
+    *,
+    beam_width: int = 128,
+    sweeps: int = 2,
+) -> np.ndarray:
+    """Jointly re-encode a cyclic seam window (tail K + head K steps) with fixed boundary bits."""
+    m = tiles.shape[0]
+    t_len = TILE_LEN
+    mask = np.uint32((1 << state_bits) - 1)
+    cum_bits = 0
+    m_tail = 0
+    while m_tail < t_len and cum_bits < state_bits:
+        cum_bits += kts[m_tail]
+        m_tail += 1
+    k_win = min(t_len // 4, max(12, 2 * m_tail))
+    f_term = k_win
+
+    def states_from_dseq(dseq: np.ndarray) -> np.ndarray:
+        st = np.zeros((m, t_len), dtype=np.uint32)
+        cs = np.zeros(m, dtype=np.uint32)
+        for t in range(t_len):
+            kt = kts[t]
+            cs = ((cs << np.uint32(kt)) | (dseq[t] & np.uint32((1 << kt) - 1))) & mask
+        for t in range(t_len):
+            kt = kts[t]
+            cs = ((cs << np.uint32(kt)) | (dseq[t] & np.uint32((1 << kt) - 1))) & mask
+            st[:, t] = cs
+        return st
+
+    dseq = np.empty((t_len, m), dtype=np.uint32)
+    for t in range(t_len):
+        dseq[t] = states[:, t] & np.uint32((1 << kts[t]) - 1)
+    seq = [t % t_len for t in range(t_len - k_win, t_len)] + list(range(k_win))
+    rows = np.arange(m)[:, None]
+
+    for _ in range(max(sweeps, 1)):
+        start_state = states[:, (t_len - k_win - 1) % t_len].copy()
+        bs = start_state[:, None].copy()
+        bc = np.zeros((m, 1), dtype=np.float32)
+        par = np.zeros((len(seq), m, beam_width), dtype=np.int16)
+        hs = np.zeros((len(seq), m, beam_width), dtype=np.uint32)
+        for si, t in enumerate(seq):
+            kt = kts[t]
+            c_len = 1 << kt
+            ch = np.arange(c_len, dtype=np.uint32)
+            b_cur = bs.shape[1]
+            cst = ((bs[:, :, None] << np.uint32(kt)) | ch[None, None, :]) & mask
+            diff = lut[cst] - tiles[:, t : t + 1, None]
+            cc = bc[:, :, None] + diff * diff
+            fc = cc.reshape(m, b_cur * c_len)
+            fs = cst.reshape(m, b_cur * c_len)
+            kk = min(beam_width, b_cur * c_len)
+            if kk < b_cur * c_len:
+                ti = np.argpartition(fc, kk - 1, axis=1)[:, :kk]
+            else:
+                ti = np.broadcast_to(np.arange(kk)[None, :], (m, kk))
+            bc = fc[rows, ti]
+            bs = fs[rows, ti]
+            par[si, :, :kk] = (ti // c_len).astype(np.int16)
+            hs[si, :, :kk] = bs
+        # Terminal fixed continuation steps score states affected by the chosen head transitions.
+        cost = np.zeros_like(bc)
+        cs = bs.copy()
+        for fj in range(f_term):
+            t = (k_win + fj) % t_len
+            kt = kts[t]
+            dd = (dseq[t] & np.uint32((1 << kt) - 1))[:, None]
+            cs = ((cs << np.uint32(kt)) | dd) & mask
+            diff = lut[cs] - tiles[:, t : t + 1]
+            cost += diff * diff
+        cur = np.argmin(bc + cost, axis=1)
+        ws = np.zeros((len(seq), m), dtype=np.uint32)
+        cb = cur.copy()
+        for si in range(len(seq) - 1, -1, -1):
+            ws[si] = hs[si, np.arange(m), cb]
+            cb = par[si, np.arange(m), cb]
+        for si, t in enumerate(seq):
+            kt = kts[t]
+            dseq[t] = ws[si] & np.uint32((1 << kt) - 1)
+        states = states_from_dseq(dseq)
+    return states
 
 def allocate_mckp_1_8_rates(
     layer_sensitivities: Dict[str, Tuple[int, float]],
@@ -257,6 +451,8 @@ def check_backward_fisher_dy_valid(
             return False, f"dy_map[{n}] has negative Fisher entries"
         if float(np.sum(arr)) <= 0.0:
             return False, f"dy_map[{n}] collapsed to all-zero"
+        if float(np.max(arr)) == float(np.min(arr)):
+            return False, f"dy_map[{n}] constant across channels (zero variance, rejected fail-closed)"
     return True, "ok"
 
 
@@ -462,6 +658,8 @@ def quantize_linear_matrix(
     w = np.asarray(weight_f32, dtype=np.float32)
     if w.ndim != 2:
         raise ValueError(f"{prefix}: expected 2D matrix, got shape {w.shape}")
+    if not np.all(np.isfinite(w)):
+        raise ValueError(f"{prefix}: non-finite (NaN/Inf) weights rejected fail-closed")
     n_out, k_in = w.shape
     h_in = hadamard_dim if (k_in >= hadamard_dim and hadamard_dim in (16, 128)) else 16
     h_out = hadamard_dim if (n_out >= hadamard_dim and hadamard_dim in (16, 128)) else 16
@@ -489,37 +687,57 @@ def quantize_linear_matrix(
             sc_arr = np.asarray(in_scales, dtype=np.float32).reshape(-1)
             if sc_arr.shape[0] < k_in:
                 raise ValueError(f"{prefix}: in_scales len {sc_arr.shape[0]} < k_in {k_in}")
+            sc_in = sc_arr[:k_in]
+            if not np.all(np.isfinite(sc_in)):
+                raise ValueError(f"{prefix}: non-finite in_scales rejected fail-closed")
+            if np.any(sc_in <= 0.0):
+                raise ValueError(f"{prefix}: non-positive in_scales rejected fail-closed")
+            # Clamp to FP16-safe positive bounds so suh_f16 and its reciprocal never overflow.
             in_sc_pad = np.ones(k_pad, dtype=np.float32)
-            in_sc_pad[:k_in] = np.maximum(np.abs(sc_arr[:k_in]), np.float32(1e-6))
+            in_sc_pad[:k_in] = np.clip(
+                sc_in, np.float32(_FP16_MIN_NORMAL), np.float32(_FP16_MAX)
+            )
         else:
             in_sc_pad = np.ones(k_pad, dtype=np.float32)
-        # Single-scale application ONLY (never multiply by in_scales twice!).
-        w_scaled = w_pad * in_sc_pad[None, :]
+
+        # Round suh magnitude to FP16 FIRST, verify finite/non-zero, then reconstruct the exact
+        # FP16-rounded disk scales in_scales_eff = 1 / |f16(suh)| before quantization.
+        suh_abs_f16 = (np.float32(1.0) / in_sc_pad).astype(np.float16)
+        if not np.all(np.isfinite(suh_abs_f16)):
+            raise ValueError(f"{prefix}: FP16 suh overflow (channels out of FP16-safe range)")
+        suh_abs_f32 = suh_abs_f16.astype(np.float32)
+        if np.any(suh_abs_f32 <= 0.0):
+            raise ValueError(f"{prefix}: FP16 suh underflowed to zero")
+        in_scales_eff = (np.float32(1.0) / suh_abs_f32).astype(np.float32)
+        if not np.all(np.isfinite(in_scales_eff)):
+            raise ValueError(f"{prefix}: non-finite reconstructed in_scales")
+        w_scaled = w_pad * in_scales_eff[None, :]
+
         if use_lever_f:
-            suh_signs, w_rot = lever_f_sign_refinement(w_scaled, h_in=h_in, h_out=h_out, seed=seed)
+            suh_signs, _ = lever_f_sign_refinement(w_scaled, h_in=h_in, h_out=h_out, seed=seed)
         else:
             suh_signs = np.ones(k_pad, dtype=np.float32)
-            w_rot = fwht_blocks_f32(w_scaled, h_in)
-            w_rot = fwht_blocks_f32(w_rot.T, h_out).T
-        # Exact FP16 suh stored on disk and reused verbatim during reconstruction.
-        suh_f16 = (suh_signs / in_sc_pad).astype(np.float16)
+
+        suh_f16 = (suh_signs * suh_abs_f32).astype(np.float16)
+        if not np.all(np.isfinite(suh_f16)):
+            raise ValueError(f"{prefix}: FP16 suh overflow")
         suh_eff = suh_f16.astype(np.float32)
+        if np.any(suh_eff == 0.0):
+            raise ValueError(f"{prefix}: FP16 suh underflowed to zero")
     else:
         if use_lever_f:
-            suh_signs, w_rot = lever_f_sign_refinement(w_pad, h_in=h_in, h_out=h_out, seed=seed)
+            suh_signs, _ = lever_f_sign_refinement(w_pad, h_in=h_in, h_out=h_out, seed=seed)
         else:
             suh_signs = np.ones(k_pad, dtype=np.float32)
-            w_rot = fwht_blocks_f32(w_pad, h_in)
-            w_rot = fwht_blocks_f32(w_rot.T, h_out).T
+        w_scaled = w_pad
         suh_f16 = None
         suh_eff = suh_signs
 
-    # Per-row RMS scale so rotated weights match cubic_warp unit variance
-    row_rms = np.sqrt(np.mean(w_rot * w_rot, axis=1) + 1e-12).astype(np.float32)
-    row_rms = np.maximum(row_rms, np.float32(1e-6))
-    svh_f16 = row_rms.astype(np.float16)
-    svh_f32 = svh_f16.astype(np.float32)
-    w_norm = w_rot / svh_f32[:, None]
+    # Normative encoder rotation: svh normalizes rows BEFORE H_out, matching decoder
+    # W_hat = diag(svh) @ H_out @ W_q @ H_in @ diag(suh).
+    w_norm, svh_f16, svh_f32 = _rotate_and_normalize(
+        w_scaled, suh_signs, h_in=h_in, h_out=h_out
+    )
 
     tiles_per_row = k_pad // TILE_LEN
     packed, recon_norm = quantize_tiles_trellis(
@@ -528,9 +746,9 @@ def quantize_linear_matrix(
         state_bits=state_bits,
         n_passes=2,
     )
-    recon_rot = recon_norm.reshape(n_pad, k_pad) * svh_f32[:, None]
-    # Inverse H_out and H_in + suh to reconstruct W_hat in original space
-    w_hat_pad = fwht_blocks_f32(recon_rot.T, h_out).T
+    # Inverse decoder reconstruction: W_hat = diag(svh) H_out W_q H_in diag(suh_eff).
+    w_hat_pad = fwht_blocks_f32(recon_norm.reshape(n_pad, k_pad).T, h_out).T
+    w_hat_pad = w_hat_pad * svh_f32[:, None]
     w_hat_pad = fwht_blocks_f32(w_hat_pad, h_in) * suh_eff[None, :]
 
     # Post-heal closed-form row output matching + optional +0 B fold into svh
@@ -546,36 +764,36 @@ def quantize_linear_matrix(
     if moe_4k_slab:
         flags |= FLAG_MOE_4K_SLAB
 
+    g_scale = np.array([1.0], dtype=np.float32)
     if post_heal:
         num = np.sum(w_pad[:n_out, :k_in] * w_hat_pad[:n_out, :k_in], axis=1)
         den = np.sum(w_hat_pad[:n_out, :k_in] * w_hat_pad[:n_out, :k_in], axis=1) + 1e-12
         s_row = np.clip(num / den, 0.5, 2.0).astype(np.float32)
-        if fold_zero_bytes and h_out == 1:
-            svh_folded = svh_f32.copy()
-            svh_folded[:n_out] *= s_row
-            svh_f16 = svh_folded.astype(np.float16)
-            w_hat_pad[:n_out, :k_in] *= (svh_f16.astype(np.float32)[:n_out] / svh_f32[:n_out])[:, None]
-        elif fold_zero_bytes:
-            # Global scalar fold (+0 B per row) preserves H_out orthogonality exactly
-            g_val = float(np.sum(w_pad[:n_out, :k_in] * w_hat_pad[:n_out, :k_in]) /
-                          (np.sum(w_hat_pad[:n_out, :k_in] ** 2) + 1e-12))
-            g_val = float(np.clip(g_val, 0.5, 2.0))
-            w_hat_pad *= np.float32(g_val)
-            g_scale = np.array([g_val], dtype=np.float32)
+        if fold_zero_bytes:
+            # s_row and svh are both post-H_out output-row diagonals and commute; fold per row.
+            s_row_full = np.ones(n_pad, dtype=np.float32)
+            s_row_full[:n_out] = s_row
+            svh_folded_f16 = (svh_f32 * s_row_full).astype(np.float16)
+            if not np.all(np.isfinite(svh_folded_f16)):
+                raise ValueError(f"{prefix}: folded svh FP16 overflow")
+            svh_folded_f32 = svh_folded_f16.astype(np.float32)
+            if np.any(svh_folded_f32 <= 0.0):
+                raise ValueError(f"{prefix}: folded svh FP16 underflow")
+            w_hat_pad = w_hat_pad * (svh_folded_f32 / svh_f32)[:, None]
+            svh_f16 = svh_folded_f16
+            svh_f32 = svh_folded_f32
         else:
             s_row_out = s_row
             flags |= FLAG_HAS_S_ROW
             w_hat_pad[:n_out, :k_in] *= s_row[:, None]
-            g_scale = np.array([1.0], dtype=np.float32)
-    else:
-        g_scale = np.array([1.0], dtype=np.float32)
 
-    if "g_scale" not in locals():
-        g_scale = np.array([1.0], dtype=np.float32)
-
+    if not np.all(np.isfinite(w_hat_pad)):
+        raise ValueError(f"{prefix}: non-finite reconstructed weight")
     err = w - w_hat_pad[:n_out, :k_in]
     sig_pow = float(np.mean(w * w)) + 1e-12
     err_pow = float(np.mean(err * err)) + 1e-12
+    if not (math.isfinite(sig_pow) and math.isfinite(err_pow) and err_pow > 0.0):
+        raise ValueError(f"{prefix}: non-finite SQNR accumulation")
     sqnr_db = 10.0 * math.log10(sig_pow / err_pow)
 
     cb_id = CB_TRELLIS_B18 if state_bits == 18 else CB_TRELLIS_B16
@@ -627,6 +845,10 @@ def quantize_zipf_matrix(
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
     """Quantize a [V, K] vocabulary/lm_head matrix using Zipf-MCKP into canonical KRZ1 tensors."""
     w = np.asarray(weight_f32, dtype=np.float32)
+    if w.ndim != 2:
+        raise ValueError(f"{prefix}: expected 2D matrix, got shape {w.shape}")
+    if not np.all(np.isfinite(w)):
+        raise ValueError(f"{prefix}: non-finite (NaN/Inf) weights rejected fail-closed")
     vocab_rows, k_in = w.shape
     h_dim = hadamard_dim if (k_in >= hadamard_dim and hadamard_dim in (16, 128)) else 16
     k_pad = _pad_dim(k_in, max(TILE_LEN, h_dim))
@@ -639,7 +861,13 @@ def quantize_zipf_matrix(
     suh_signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=k_pad)
     w_rot = fwht_blocks_f32(w_pad * suh_signs[None, :], h_dim)
 
-    row_scales = np.maximum(np.sqrt(np.mean(w_rot * w_rot, axis=1) + 1e-12), 1e-6).astype(np.float16)
+    row_rms = np.sqrt(np.mean(w_rot * w_rot, axis=1)).astype(np.float32)
+    if not np.all(np.isfinite(row_rms)):
+        raise ValueError(f"{prefix}: non-finite Zipf row RMS")
+    row_rms = np.clip(row_rms, np.float32(_FP16_MIN_NORMAL), np.float32(_FP16_MAX))
+    row_scales = row_rms.astype(np.float16)
+    if not np.all(np.isfinite(row_scales)) or np.any(row_scales.astype(np.float32) <= 0.0):
+        raise ValueError(f"{prefix}: invalid FP16 Zipf row scales")
     w_norm = w_rot / row_scales.astype(np.float32)[:, None]
 
     # Assign Zipf tiers by token rank (proxy for Zipf frequency when no corpus histogram provided)
@@ -723,9 +951,7 @@ def verify_checkpoint_0ulp(
     allow_legacy_compat: bool = True,
 ) -> Dict[str, Any]:
     """Read back a KroQ safetensors file strictly from disk and verify fail-closed headers & unpack."""
-    from safetensors.numpy import load_file
-
-    tensors = load_file(str(safetensors_path))
+    tensors = load_safetensors_file(safetensors_path)
     header_keys = sorted(k for k in tensors if k.endswith(".header"))
     if not header_keys:
         raise ValueError(f"{safetensors_path}: no KroQ .header tensors found")
@@ -744,26 +970,80 @@ def verify_checkpoint_0ulp(
 
     for hk in header_keys:
         raw = tensors[hk]
+        if raw.dtype != np.uint32 or raw.size != 12 or raw.ndim != 1:
+            raise ValueError(
+                f"{hk}: fail-closed header must be 1-D uint32[12] (48 B), "
+                f"got dtype={raw.dtype} shape={raw.shape}"
+            )
         prefix = hk[: -len(".header")]
-        magic = int(np.asarray(raw, dtype=np.uint32).reshape(-1)[0])
+        magic = int(raw.reshape(-1)[0])
         if magic in (0x315A524B, 0x58455A34):
             zh = parse_zipf_header(raw, allow_legacy_compat=allow_legacy_compat)
-            tier_n16s = tensors[f"{prefix}.tier_bpw_n16"].astype(np.int64)
+            if not allow_legacy_compat and (zh.z_flags & ~0x3F):
+                raise ValueError(f"{prefix}: reserved KRZ1 z_flags bits set in 0x{zh.z_flags:08X}")
+            # Mandatory KRZ1 companion tensors.
+            for suffix in (
+                "tier_bpw_n16",
+                "tier_offsets",
+                "row_tier",
+                "row_tier_block_prefix",
+                "row_scale",
+                "suh",
+            ):
+                if f"{prefix}.{suffix}" not in tensors:
+                    raise ValueError(f"{prefix}: missing required KRZ1 tensor .{suffix}")
+            tier_bpw = tensors[f"{prefix}.tier_bpw_n16"]
+            if tier_bpw.dtype != np.uint16 or tier_bpw.shape != (zh.num_tiers,):
+                raise ValueError(
+                    f"{prefix}.tier_bpw_n16: expected uint16[{zh.num_tiers}], "
+                    f"got {tier_bpw.dtype} {tier_bpw.shape}"
+                )
+            tier_n16s = np.array([validate_n16(int(v)) for v in tier_bpw], dtype=np.int64)
             tier_offsets = validate_zipf_tier_offsets(
                 tensors[f"{prefix}.tier_offsets"], zh.num_tiers, zh.vocab_rows
             )
-            bp_key = f"{prefix}.row_tier_block_prefix"
-            if bp_key in tensors:
-                expect_bp_shape = (zipf_num_blocks(zh.vocab_rows), zh.num_tiers)
-                if tensors[bp_key].shape != expect_bp_shape:
-                    raise ValueError(f"{bp_key}: shape {tensors[bp_key].shape} != {expect_bp_shape}")
             rt = tensors[f"{prefix}.row_tier"]
             tier_ids = (
                 unpack_row_tiers_nibble4(rt, zh.vocab_rows)
                 if (zh.z_flags & ZFLAG_ROW_TIER_NIBBLE4)
                 else rt.reshape(-1)[: zh.vocab_rows]
             )
+            # Validate row_tier_block_prefix shape, dtype, OOB and mathematical consistency.
+            bp_key = f"{prefix}.row_tier_block_prefix"
+            bp = tensors[bp_key]
+            expect_bp_shape = (zipf_num_blocks(zh.vocab_rows), zh.num_tiers)
+            if bp.shape != expect_bp_shape or bp.dtype != np.uint32:
+                raise ValueError(
+                    f"{bp_key}: expected uint32{expect_bp_shape}, got {bp.dtype} {bp.shape}"
+                )
+            if np.any(bp > zh.vocab_rows):
+                raise ValueError(f"{bp_key}: out-of-bounds row_tier_block_prefix entry > vocab_rows")
+            exp_bp = np.zeros(expect_bp_shape, dtype=np.uint32)
+            running = np.zeros(zh.num_tiers, dtype=np.uint64)
+            for b in range(expect_bp_shape[0]):
+                exp_bp[b] = running.astype(np.uint32)
+                seg = tier_ids[b * ZIPF_BLOCK_ROWS : min(zh.vocab_rows, (b + 1) * ZIPF_BLOCK_ROWS)]
+                for tid in range(zh.num_tiers):
+                    running[tid] += int(np.sum(seg == tid))
+            if not np.array_equal(bp, exp_bp):
+                raise ValueError(f"{bp_key}: contents do not match row_tier block prefix counts")
+            # Validate row_scale, suh, tier payload presence/sizes, and total_payload_bytes.
+            rs = tensors[f"{prefix}.row_scale"]
+            if rs.dtype != np.uint16 or rs.size != zh.vocab_rows:
+                raise ValueError(
+                    f"{prefix}.row_scale: expected uint16[{zh.vocab_rows}], got {rs.dtype} {rs.shape}"
+                )
+            rs_f32 = rs.view(np.float16).astype(np.float32)
+            if not np.all(np.isfinite(rs_f32)) or np.any(rs_f32 <= 0.0):
+                raise ValueError(f"{prefix}.row_scale: non-finite or non-positive FP16 scale")
+            suh_arr = tensors[f"{prefix}.suh"]
+            if suh_arr.itemsize != 1 or suh_arr.size != zh.k_pad // 8:
+                raise ValueError(
+                    f"{prefix}.suh: expected bit-1 uint8[{zh.k_pad // 8}], "
+                    f"got {suh_arr.dtype} {suh_arr.shape}"
+                )
             tiles_per_row = zh.k_pad // TILE_LEN
+            expected_total_payload = 0
             for tid, n16 in enumerate(tier_n16s.tolist()):
                 cnt = int(np.sum(tier_ids == tid))
                 span = int(tier_offsets[tid + 1]) - int(tier_offsets[tid])
@@ -771,13 +1051,20 @@ def verify_checkpoint_0ulp(
                     raise ValueError(
                         f"{prefix}.tier_offsets[{tid}]: row span {span} != row_tier count {cnt}"
                     )
-                pk = f"{prefix}.tier_{tid}.payload"
-                if pk not in tensors:
-                    continue
-                payload = tensors[pk]
                 expected_words = cnt * tiles_per_row * total_words_n16(n16)
+                pk = f"{prefix}.tier_{tid}.payload"
+                if expected_words == 0:
+                    if pk in tensors and tensors[pk].size != 0:
+                        raise ValueError(f"{pk}: non-empty payload for empty tier")
+                    continue
+                if pk not in tensors:
+                    raise ValueError(f"{prefix}: missing required KRZ1 tier payload .tier_{tid}.payload")
+                payload = tensors[pk]
+                if payload.dtype != np.uint16:
+                    raise ValueError(f"{pk}: expected uint16 payload, got dtype {payload.dtype}")
                 if payload.size != expected_words:
                     raise ValueError(f"{pk}: size {payload.size} != expected {expected_words}")
+                expected_total_payload += payload.nbytes
                 unp = unpack_batch_n16(payload, state_bits=zh.state_bits, n16=n16)
                 if not np.all(np.isfinite(unp["f32"])):
                     raise ValueError(f"{pk}: non-finite decoded weight")
@@ -785,25 +1072,89 @@ def verify_checkpoint_0ulp(
                 rt_packed = pack_tiles_n16(unp["states"], n16)
                 if not np.array_equal(rt_packed.reshape(-1), payload.reshape(-1)):
                     raise ValueError(f"{pk}: 0-ULP circular repack mismatch")
+            if int(zh.total_payload_bytes) != int(expected_total_payload):
+                raise ValueError(
+                    f"{prefix}: KRZ1 header total_payload_bytes={zh.total_payload_bytes} "
+                    f"!= actual tier payload bytes {expected_total_payload}"
+                )
             total_params += zh.vocab_rows * zh.k_in
             zipf_checked += 1
         else:
             hdr = parse_header(raw, allow_legacy_compat=allow_legacy_compat)
+            if not allow_legacy_compat and (hdr.flags & FLAG_USED_FP16_SQ):
+                raise ValueError(
+                    f"{prefix}: strict mode rejects legacy FLAG_USED_FP16_SQ (bit 0); "
+                    "canonical v1.0 writes FLAG_SUH_IS_FP16 (bit 10)"
+                )
             pk = next(
                 (f"{prefix}{suf}" for suf in (".stream", ".packed", ".trellis") if f"{prefix}{suf}" in tensors),
                 None,
             )
             if pk is None:
                 raise ValueError(f"{prefix}: missing payload tensor (.stream / .packed / .trellis)")
-            if f"{prefix}.suh" in tensors:
-                suh_arr = tensors[f"{prefix}.suh"]
-                if hdr.suh_is_fp16:
-                    if suh_arr.size != hdr.k_pad or suh_arr.itemsize != 2:
-                        raise ValueError(f"{prefix}.suh: FP16 suh expected {hdr.k_pad}x2B, got {suh_arr.shape} {suh_arr.dtype}")
-                else:
-                    if suh_arr.size != hdr.k_pad // 8 or suh_arr.itemsize != 1:
-                        raise ValueError(f"{prefix}.suh: bit-1 suh expected {hdr.k_pad // 8}x1B, got {suh_arr.shape} {suh_arr.dtype}")
+            # Mandatory companion tensors: .suh (aliases accepted), .svh, .g_scale (flag-gated), .s_row (flag-gated).
+            suh_key = None
+            for suffix in (".suh", ".suh_f16", ".suh_bit1"):
+                if f"{prefix}{suffix}" in tensors:
+                    suh_key = f"{prefix}{suffix}"
+                    break
+            if suh_key is None:
+                raise ValueError(f"{prefix}: missing required companion tensor .suh")
+            suh_arr = tensors[suh_key]
+            if hdr.suh_is_fp16:
+                if suh_arr.dtype != np.uint16 or suh_arr.size != hdr.k_pad:
+                    raise ValueError(
+                        f"{suh_key}: FP16 suh expected uint16[{hdr.k_pad}], "
+                        f"got {suh_arr.dtype} {suh_arr.shape}"
+                    )
+                suh_f32 = suh_arr.view(np.float16).astype(np.float32)
+                if not np.all(np.isfinite(suh_f32)) or np.any(suh_f32 == 0.0):
+                    raise ValueError(f"{suh_key}: non-finite or zero FP16 suh scale")
+            else:
+                if suh_arr.itemsize != 1 or suh_arr.size != hdr.k_pad // 8:
+                    raise ValueError(
+                        f"{suh_key}: bit-1 suh expected {hdr.k_pad // 8}x1B, "
+                        f"got {suh_arr.shape} {suh_arr.dtype}"
+                    )
+            svh_key = f"{prefix}.svh"
+            if svh_key not in tensors:
+                raise ValueError(f"{prefix}: missing required companion tensor .svh")
+            svh_arr = tensors[svh_key]
+            if svh_arr.dtype != np.uint16 or svh_arr.size != hdr.n_pad:
+                raise ValueError(
+                    f"{svh_key}: expected uint16[{hdr.n_pad}], got {svh_arr.dtype} {svh_arr.shape}"
+                )
+            svh_f32 = svh_arr.view(np.float16).astype(np.float32)
+            if not np.all(np.isfinite(svh_f32)) or np.any(svh_f32 <= 0.0):
+                raise ValueError(f"{svh_key}: non-finite or non-positive FP16 scale")
+            if hdr.flags & FLAG_HAS_G_SCALE:
+                gk = f"{prefix}.g_scale"
+                if gk not in tensors:
+                    raise ValueError(f"{prefix}: FLAG_HAS_G_SCALE set but companion tensor .g_scale missing")
+                g_arr = tensors[gk]
+                if g_arr.size != 1 or g_arr.dtype != np.float32:
+                    raise ValueError(f"{gk}: expected float32[1], got {g_arr.dtype} {g_arr.shape}")
+                if not np.all(np.isfinite(g_arr)):
+                    raise ValueError(f"{gk}: non-finite g_scale")
+            if hdr.flags & FLAG_HAS_S_ROW:
+                sk = f"{prefix}.s_row"
+                if sk not in tensors:
+                    raise ValueError(f"{prefix}: FLAG_HAS_S_ROW set but companion tensor .s_row missing")
+                s_arr = tensors[sk]
+                if s_arr.dtype != np.float32 or s_arr.size != hdr.n_out:
+                    raise ValueError(
+                        f"{sk}: expected float32[{hdr.n_out}], got {s_arr.dtype} {s_arr.shape}"
+                    )
+                if not np.all(np.isfinite(s_arr)):
+                    raise ValueError(f"{sk}: non-finite s_row")
             payload = tensors[pk]
+            if payload.dtype != np.uint16:
+                raise ValueError(f"{pk}: expected uint16 payload, got dtype {payload.dtype}")
+            if payload.size != hdr.n_tiles * hdr.words_per_tile:
+                raise ValueError(
+                    f"{pk}: truncated/mismatched payload size {payload.size} != "
+                    f"{hdr.n_tiles * hdr.words_per_tile} words"
+                )
             if payload.nbytes != hdr.payload_bytes:
                 raise ValueError(f"{pk}: nbytes {payload.nbytes} != header {hdr.payload_bytes}")
             unp = unpack_batch_n16(payload, state_bits=hdr.state_bits, n16=hdr.n_sixteenths)
@@ -851,7 +1202,7 @@ def quantize_safetensors_checkpoint(
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Quantize a local safetensors checkpoint into KroQ v1.0 (KRQ1/KRZ1) format."""
-    from safetensors.numpy import load_file, save_file
+    from safetensors.numpy import save_file
 
     preset = TIERS[tier]
     target_bpw = float(bpw if bpw is not None else preset["bpw"])
@@ -868,7 +1219,7 @@ def quantize_safetensors_checkpoint(
     # Load or dry-run plan
     weights: Dict[str, np.ndarray] = {}
     for sf in st_files:
-        weights.update(load_file(str(sf)))
+        weights.update(load_safetensors_file(sf))
 
     linear_keys: List[str] = []
     vocab_keys: List[str] = []
@@ -893,22 +1244,18 @@ def quantize_safetensors_checkpoint(
     # Normalize legacy self_attn.g_proj -> self_attn.gate_proj & suppress duplicates.
     canonical_name_map: Dict[str, str] = {}
     replaced_passthrough: set[str] = set()
+    best_key_for_canon: Dict[str, str] = {}
     for k in linear_keys:
         canon_k = normalize_canonical_layer_name(k, weights.keys())
         canonical_name_map[k] = canon_k
         if canon_k != k:
             replaced_passthrough.add(canon_k)
+        # Prefer the canonical key itself when both g_proj and gate_proj exist
+        # (alphabetical order alone would otherwise keep legacy g_proj first).
+        if canon_k not in best_key_for_canon or k == canon_k:
+            best_key_for_canon[canon_k] = k
     passthrough_keys = [k for k in passthrough_keys if k not in replaced_passthrough]
-    # Deduplicate if both g_proj.weight and gate_proj.weight appeared as 2D linears.
-    seen_canon: set[str] = set()
-    dedup_linear_keys: List[str] = []
-    for k in linear_keys:
-        ck = canonical_name_map[k]
-        if ck in seen_canon:
-            continue
-        seen_canon.add(ck)
-        dedup_linear_keys.append(k)
-    linear_keys = dedup_linear_keys
+    linear_keys = [best_key_for_canon[ck] for ck in sorted(best_key_for_canon.keys())]
 
     # Use exact Kronecker-Fisher Lagrangian sum-KL MCKP when backward Fisher is supplied.
     mckp_mode = "proxy_var_mckp_1_8"

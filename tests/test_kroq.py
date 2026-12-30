@@ -307,10 +307,12 @@ def test_audit29_fix1_backward_fisher_and_kf_lagrangian_mckp(tmp_path: Path) -> 
         "layers.0.feed_forward.w1.weight": np.full(256, 7e-2, dtype=np.float32),
         "layers.0.self_attn.v_proj.weight": np.full(256, 5e-3, dtype=np.float32),
     }
+    # Non-constant per-channel backward Fisher (constant vectors are rejected fail-closed).
+    ramp = np.linspace(0.5, 1.5, 128, dtype=np.float32)
     dy_true = {
-        "layers.0.conv.out_proj.weight": np.full(128, 2e-2, dtype=np.float32),
-        "layers.0.feed_forward.w1.weight": np.full(128, 2e-7, dtype=np.float32),
-        "layers.0.self_attn.v_proj.weight": np.full(128, 5e-5, dtype=np.float32),
+        "layers.0.conv.out_proj.weight": (ramp * np.float32(2e-2)).astype(np.float32),
+        "layers.0.feed_forward.w1.weight": (ramp * np.float32(2e-7)).astype(np.float32),
+        "layers.0.self_attn.v_proj.weight": (ramp * np.float32(5e-5)).astype(np.float32),
     }
     w_frob = {k: 100.0 for k in shapes}
 
@@ -376,8 +378,9 @@ def test_audit29_fix2_no_fp16_sq_double_scaling_clean_fp16_inscale() -> None:
 
     # 3. Verify disk-reconstructed W matches in-RAM recon_f32 (proves single-scale, NO double-scaling!)
     unp = unpack_batch_n16(res.packed, state_bits=hdr.state_bits, n16=hdr.n_sixteenths)
-    w_rot = unp["f32"].reshape(128, 256) * res.svh.view(np.float16).astype(np.float32)[:, None]
-    w_rec = fwht_blocks_f32(w_rot.T, 128).T
+    # Normative decoder order: W_hat = D_svh * H_out * W_q * H_in * D_suh.
+    w_q = unp["f32"].reshape(128, 256)
+    w_rec = fwht_blocks_f32(w_q.T, 128).T * res.svh.view(np.float16).astype(np.float32)[:, None]
     w_rec = fwht_blocks_f32(w_rec, 128) * res.suh.view(np.float16).astype(np.float32)[None, :]
     w_rec *= float(res.g_scale[0])
     if res.s_row is not None:
@@ -532,3 +535,339 @@ def test_tensor_core_perm_256_and_tc16_matvec():
     assert np.allclose(y_tc16, y_ref, atol=1e-4, rtol=1e-4)
     assert np.all(np.isfinite(y_tc16_i8))
     assert float(np.max(np.abs(y_tc16 - y_tc16_i8))) < 1.0
+
+
+def _write_bf16_safetensors(path: Path, tensors_f32: dict[str, np.ndarray]) -> None:
+    """Write a synthetic BF16 safetensors file using raw uint16 << 16 encoding (zero torch)."""
+    import struct
+
+    entries = {}
+    blobs = []
+    offset = 0
+    for k, arr in tensors_f32.items():
+        a = np.asarray(arr, dtype=np.float32)
+        u = a.view(np.uint32)
+        rounded = (u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)
+        raw = rounded.astype("<u2").tobytes()
+        entries[k] = {"dtype": "BF16", "shape": list(a.shape), "data_offsets": [offset, offset + len(raw)]}
+        offset += len(raw)
+        blobs.append(raw)
+    hdr = json.dumps(entries, separators=(",", ":")).encode("utf-8")
+    with path.open("wb") as f:
+        f.write(struct.pack("<Q", len(hdr)))
+        f.write(hdr)
+        for b in blobs:
+            f.write(b)
+
+
+def test_circular_tail_biting_boundary_mse_ratio() -> None:
+    """Circular encoder must close the tail-biting loop (no boundary MSE spike t=0..7)."""
+    from kroq.codec import unpack_batch_n16
+    from kroq.quant import quantize_tiles_trellis
+
+    rng = np.random.default_rng(42)
+    tiles = rng.standard_normal((256, 256)).astype(np.float32)
+    packed, recon = quantize_tiles_trellis(tiles, n16=48, state_bits=16, n_passes=2, beam_width=16)
+    err = (recon - tiles) ** 2
+    head_mse = float(err[:, 0:8].mean())
+    body_mse = float(err[:, 128:256].mean())
+    ratio = head_mse / body_mse
+    assert ratio <= 1.5, f"tail-biting boundary MSE ratio {ratio:.3f} > 1.5 (head={head_mse} body={body_mse})"
+    assert np.all(np.isfinite(recon))
+    unp = unpack_batch_n16(packed, state_bits=16, n16=48)
+    assert np.all(np.isfinite(unp["f32"]))
+    small = tiles[:32]
+    for n16 in (24, 32, 40, 64, 80):
+        _p2, r2 = quantize_tiles_trellis(small, n16=n16, state_bits=16, n_passes=2, beam_width=16)
+        e2 = (r2 - small) ** 2
+        ratio2 = float(e2[:, 0:8].mean() / e2[:, 128:256].mean())
+        assert ratio2 <= 1.5, f"n16={n16}: boundary MSE ratio {ratio2:.3f} > 1.5"
+
+
+def _run_c11_matvec_parity(tmp_path: Path, res, hdr, x: np.ndarray) -> np.ndarray:
+    """Compile/run csrc/kroq_ref.c header-driven matvec on disk tensors and return y_out."""
+    import subprocess
+
+    d = tmp_path / "c11_parity"
+    d.mkdir(parents=True, exist_ok=True)
+    res.header.astype("<u4").tofile(d / "header.u32")
+    res.packed.astype("<u2").tofile(d / "stream.u16")
+    if hdr.suh_is_fp16:
+        res.suh.view(np.uint16).astype("<u2").tofile(d / "suh.bin")
+    else:
+        res.suh.astype(np.uint8).tofile(d / "suh.bin")
+    res.svh.astype("<u2").tofile(d / "svh.u16")
+    res.g_scale.astype("<f4").tofile(d / "g.f32")
+    if res.s_row is not None:
+        res.s_row.astype("<f4").tofile(d / "srow.f32")
+    x.astype("<f4").tofile(d / "x.f32")
+
+    harness = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include "kroq_ref.h"
+static void *rd(const char *p, size_t nbytes) {
+    FILE *f = fopen(p, "rb"); if (!f) { perror(p); exit(2); }
+    void *b = malloc(nbytes ? nbytes : 1);
+    if (nbytes && fread(b, 1, nbytes, f) != nbytes) { fprintf(stderr, "short read %s\n", p); exit(3); }
+    fclose(f); return b;
+}
+int main(void) {
+    uint32_t raw[12]; kroq_header_t hdr;
+    FILE *f = fopen("header.u32", "rb"); if (!f || fread(raw, 4, 12, f) != 12) return 4; fclose(f);
+    if (kroq_parse_header(raw, 0, &hdr) != KROQ_OK) return 5;
+    size_t tiles = ((size_t)hdr.n_pad * (size_t)hdr.k_pad) / 256u;
+    size_t words = (size_t)hdr.words_per_tile;
+    uint16_t *pw = (uint16_t*)rd("stream.u16", tiles * words * 2u);
+    float *x = (float*)rd("x.f32", (size_t)hdr.k_pad * 4u);
+    void *suh = NULL;
+    if (kroq_flags_suh_is_fp16(hdr.flags)) suh = rd("suh.bin", (size_t)hdr.k_pad * 2u);
+    else suh = rd("suh.bin", (size_t)hdr.k_pad / 8u);
+    uint16_t *svh = (uint16_t*)rd("svh.u16", (size_t)hdr.n_pad * 2u);
+    float *g = (float*)rd("g.f32", 4u);
+    float *srow = NULL;
+    if (hdr.flags & KROQ_FLAG_HAS_S_ROW) srow = (float*)rd("srow.f32", (size_t)hdr.n_out * 4u);
+    float *work = (float*)malloc((size_t)hdr.k_pad * 4u);
+    float *y = (float*)malloc((size_t)hdr.n_pad * 4u);
+    int rc = kroq_decode_linear_matvec_header_f32(
+        &hdr, pw, x, work, suh, KROQ_HMODE_H128, svh, srow, g[0], 0, y);
+    if (rc != KROQ_OK) return 6;
+    f = fopen("y.f32", "wb"); if (!f || fwrite(y, 4, (size_t)hdr.n_out, f) != (size_t)hdr.n_out) return 7; fclose(f);
+    return 0;
+}
+"""
+    c_path = d / "harness.c"
+    c_path.write_text(harness)
+    exe = d / "harness"
+    subprocess.run(
+        ["gcc", "-std=c11", "-O2", "-I", str(REPO_ROOT / "csrc"),
+         str(REPO_ROOT / "csrc" / "kroq_ref.c"), str(c_path), "-lm", "-o", str(exe)],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run([str(exe)], cwd=str(d), check=True, capture_output=True, text=True)
+    return np.fromfile(d / "y.f32", dtype="<f4")
+
+
+def test_svh_h_out_ordering_parity_with_codec_and_c11(tmp_path: Path) -> None:
+    """svh/H_out encoder order must match codec.py, C11 ref, and eliminate silent collapse."""
+    from kroq.codec import decode_linear_matvec_f32
+    from kroq.format import FLAG_USE_H128_OUT, parse_header
+
+    rng = np.random.default_rng(2026)
+    n_out, k_in = 128, 256
+    # H_128-aligned structured rank-1 + noise matrix (heterogeneous row norms within H_out blocks).
+    u = rng.standard_normal((n_out, 1)).astype(np.float32)
+    v = rng.standard_normal((1, k_in)).astype(np.float32)
+    aligned = ((u @ v) * 0.05 + rng.standard_normal((n_out, k_in)).astype(np.float32) * 0.01).astype(np.float32)
+    spiky = (rng.standard_normal((n_out, k_in)).astype(np.float32) * 0.05).astype(np.float32)
+    spiky[:16] *= 8.0
+
+    for name, w in (("h128_aligned", aligned), ("spiky_rows", spiky)):
+        res = quantize_linear_matrix(w, prefix=f"test.{name}", n16=64, hadamard_dim=128, seed=42)
+        hdr = parse_header(res.header, allow_legacy_compat=False)
+        assert hdr.n_pad == 128 and hdr.k_pad == 256
+        x = rng.standard_normal(k_in).astype(np.float32)
+        x_pad = np.zeros(256, dtype=np.float32)
+        x_pad[:k_in] = x
+        y_dec = decode_linear_matvec_f32(
+            res.packed, hdr.n_pad, hdr.k_pad, hdr.state_bits, hdr.n_sixteenths, x_pad,
+            suh_bits=res.suh if not hdr.suh_is_fp16 else None,
+            suh_f16bits=res.suh if hdr.suh_is_fp16 else None,
+            h_in_mode=128, h_out_mode=128 if (hdr.flags & FLAG_USE_H128_OUT) else 16,
+            svh_f16bits=res.svh, s_row_f32=res.s_row, n_out=hdr.n_out,
+            g_scale=float(res.g_scale[0]),
+        )[: hdr.n_out]
+        y_enc = res.recon_f32 @ x
+        y_c11 = _run_c11_matvec_parity(tmp_path, res, hdr, x_pad)
+        denom = float(np.linalg.norm(y_dec)) + 1e-12
+        rel = float(np.linalg.norm(y_enc - y_dec)) / denom
+        assert rel < 1e-4, f"{name}: encoder/decoder svh ordering mismatch rel_l2={rel}"
+        assert float(np.max(np.abs(y_c11 - y_dec))) < 2e-3
+        y_true = w @ x
+        sqnr_true = float(10.0 * np.log10(np.mean(y_true**2) / max(np.mean((y_dec - y_true) ** 2), 1e-30)))
+        assert res.sqnr_db > 12.0, f"{name}: reported SQNR collapsed: {res.sqnr_db}"
+        assert sqnr_true > 8.0, f"{name}: actual decoder SQNR collapsed: {sqnr_true}"
+
+
+def test_fp16_in_scales_and_nonfinite_guards() -> None:
+    """Fail-closed on non-finite weights / invalid in_scales; FP16-safe clamping preserves reconstruction."""
+    from kroq.quant import check_backward_fisher_dy_valid
+
+    rng = np.random.default_rng(77)
+    w = rng.standard_normal((64, 256)).astype(np.float32) * 0.05
+
+    bad_w = w.copy()
+    bad_w[0, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        quantize_linear_matrix(bad_w, "bad.w", n16=48)
+
+    for bad_val, match in (
+        (np.nan, "non-finite"),
+        (np.inf, "non-finite"),
+        (-1.0, "non-positive"),
+        (0.0, "non-positive"),
+    ):
+        sc = np.full(256, 1.0, dtype=np.float32)
+        sc[3] = bad_val
+        with pytest.raises(ValueError, match=match):
+            quantize_linear_matrix(w, "bad.sc", n16=48, in_scales=sc)
+
+    for tiny, huge in ((1e-6, 1e6), (1e-12, 1e9)):
+        sc = np.full(256, 1.0, dtype=np.float32)
+        sc[0] = tiny
+        sc[1] = huge
+        res = quantize_linear_matrix(w, "clamped.sc", n16=48, in_scales=sc, seed=5)
+        assert np.all(np.isfinite(res.recon_f32))
+        suh_f16 = res.suh.view(np.float16).astype(np.float32)
+        assert np.all(np.isfinite(suh_f16)) and np.all(suh_f16 != 0.0)
+        assert np.isfinite(res.sqnr_db)
+
+    ok, reason = check_backward_fisher_dy_valid(
+        {"l0": np.ones(128, dtype=np.float32)}, ["l0"], dy_is_backward=True
+    )
+    assert ok is False and "constant" in reason
+    ok2, reason2 = check_backward_fisher_dy_valid(
+        {"l0": np.full(64, 3.0, dtype=np.float32)}, ["l0"], dy_is_backward=True
+    )
+    assert ok2 is False and "constant" in reason2
+    varying = np.linspace(1.0, 2.0, 64, dtype=np.float32)
+    ok3, _ = check_backward_fisher_dy_valid({"l0": varying}, ["l0"], dy_is_backward=True)
+    assert ok3 is True
+
+
+def test_bf16_safetensors_roundtrip_quantize_and_gate_proj_preference(tmp_path: Path) -> None:
+    """BF16 checkpoints quantize cleanly (zero torch) and canonical gate_proj beats legacy g_proj."""
+    from safetensors.numpy import load_file
+
+    rng = np.random.default_rng(99)
+    gate_w = rng.standard_normal((64, 256)).astype(np.float32) * 0.05
+    g_w = np.zeros((64, 256), dtype=np.float32)
+    norm = rng.standard_normal(256).astype(np.float32)
+    embed = rng.standard_normal((128, 256)).astype(np.float32) * 0.02
+
+    bf16_in = tmp_path / "model_bf16.safetensors"
+    _write_bf16_safetensors(
+        bf16_in,
+        {
+            "model.layers.0.self_attn.g_proj.weight": g_w,
+            "model.layers.0.self_attn.gate_proj.weight": gate_w,
+            "model.norm.weight": norm,
+            "model.embed_tokens.weight": embed,
+        },
+    )
+    out_dir = tmp_path / "bf16_out"
+    man = quantize_safetensors_checkpoint(bf16_in, out_dir, tier="3.0", zipf_mckp=True, verify_0ulp=True)
+    assert man["verify"]["roundtrip_0ulp"] is True
+    assert any("gate_proj" in l["name"] for l in man["layers"])
+    assert not any("g_proj" in l["name"] for l in man["layers"])
+    st_out = out_dir / "model.safetensors"
+    assert verify_checkpoint_0ulp(st_out, allow_legacy_compat=False)["roundtrip_0ulp"] is True
+    assert inspect_path(st_out, allow_legacy_compat=False)["linear_layers"] >= 1
+    tensors = load_file(str(st_out))
+    hdr = parse_header(tensors["model.layers.0.self_attn.gate_proj.kroq.header"], allow_legacy_compat=False)
+    svh = tensors["model.layers.0.self_attn.gate_proj.kroq.svh"].view(np.float16).astype(np.float32)
+    assert hdr.n_out == 64 and np.any(svh > 0.0)
+
+
+def test_verify_and_inspect_fail_closed_on_corrupt_checkpoints(tmp_path: Path) -> None:
+    """verify_checkpoint_0ulp and kroq-inspect --strict must reject every corrupt/truncated case."""
+    from safetensors.numpy import load_file, save_file
+
+    rng = np.random.default_rng(1234)
+    raw_st = tmp_path / "raw.safetensors"
+    save_file(
+        {
+            "model.layers.0.mlp.up_proj.weight": rng.standard_normal((64, 256)).astype(np.float32) * 0.04,
+            "model.embed_tokens.weight": rng.standard_normal((128, 256)).astype(np.float32) * 0.02,
+        },
+        str(raw_st),
+    )
+    out_dir = tmp_path / "valid"
+    quantize_safetensors_checkpoint(
+        raw_st, out_dir, tier="3.0", zipf_mckp=True, fold_zero_bytes=False, verify_0ulp=True
+    )
+    valid_st = out_dir / "model.safetensors"
+    base = load_file(str(valid_st))
+
+    def _save_mut(mut: dict[str, np.ndarray], name: str) -> Path:
+        p = tmp_path / name
+        save_file(mut, str(p))
+        return p
+
+    def _expect_err(mut: dict[str, np.ndarray], name: str, match: str) -> None:
+        p = _save_mut(mut, name)
+        with pytest.raises(ValueError, match=match):
+            verify_checkpoint_0ulp(p, allow_legacy_compat=False)
+        with pytest.raises(ValueError, match=match):
+            inspect_path(p, allow_legacy_compat=False)
+
+    lin_pref = "model.layers.0.mlp.up_proj.kroq"
+    zipf_pref = "model.embed_tokens.kroq_zipf"
+
+    for suf in ("suh", "svh", "g_scale", "s_row"):
+        m = dict(base)
+        del m[f"{lin_pref}.{suf}"]
+        _expect_err(m, f"missing_{suf}.safetensors", f"(missing.*{suf}|{suf}.*missing)")
+
+    m = dict(base)
+    svh = m[f"{lin_pref}.svh"].copy()
+    svh[0] = 0x7C00
+    m[f"{lin_pref}.svh"] = svh
+    _expect_err(m, "inf_svh.safetensors", "svh|FP16")
+
+    m = dict(base)
+    g = m[f"{lin_pref}.g_scale"].copy()
+    g[0] = np.nan
+    m[f"{lin_pref}.g_scale"] = g
+    _expect_err(m, "nan_g.safetensors", "g_scale")
+
+    m = dict(base)
+    sr = m[f"{lin_pref}.s_row"].copy()
+    sr[0] = np.inf
+    m[f"{lin_pref}.s_row"] = sr
+    _expect_err(m, "inf_srow.safetensors", "s_row")
+
+    m = dict(base)
+    del m[f"{zipf_pref}.tier_0.payload"]
+    p = _save_mut(m, "missing_tier0.safetensors")
+    with pytest.raises(ValueError, match="tier_0|tier payload"):
+        verify_checkpoint_0ulp(p, allow_legacy_compat=False)
+    with pytest.raises(ValueError, match="tier_0|tier"):
+        inspect_path(p, allow_legacy_compat=False)
+
+    m = dict(base)
+    bp = m[f"{zipf_pref}.row_tier_block_prefix"].copy()
+    bp[0, 0] = 999999
+    m[f"{zipf_pref}.row_tier_block_prefix"] = bp
+    p = _save_mut(m, "oob_bp.safetensors")
+    with pytest.raises(ValueError, match="row_tier_block_prefix"):
+        verify_checkpoint_0ulp(p, allow_legacy_compat=False)
+    with pytest.raises(ValueError, match="row_tier_block_prefix"):
+        inspect_path(p, allow_legacy_compat=False)
+
+    m = dict(base)
+    zh = m[f"{zipf_pref}.header"].copy()
+    zh[9] = np.uint32(12345)
+    m[f"{zipf_pref}.header"] = zh
+    _expect_err(m, "bad_total_payload.safetensors", "total_payload_bytes")
+
+    m = dict(base)
+    stream = m[f"{lin_pref}.stream"]
+    m[f"{lin_pref}.stream"] = stream[:1].copy()
+    p = _save_mut(m, "truncated_stream.safetensors")
+    with pytest.raises(ValueError, match="truncated|payload|stream"):
+        verify_checkpoint_0ulp(p, allow_legacy_compat=False)
+    with pytest.raises(ValueError, match="truncated|stream"):
+        inspect_path(p, allow_legacy_compat=False)
+
+    for nbytes, arr in ((10, np.zeros(10, dtype=np.uint8)), (44, np.zeros(11, dtype=np.uint32))):
+        ph = tmp_path / f"trunc_hdr_{nbytes}.safetensors"
+        save_file({"bad.header": arr}, str(ph))
+        with pytest.raises(ValueError, match="header|truncated|uint32"):
+            verify_checkpoint_0ulp(ph, allow_legacy_compat=False)
+        with pytest.raises(ValueError, match="header|truncated|48"):
+            inspect_path(ph, allow_legacy_compat=False)
+        with pytest.raises(ValueError, match="header|truncated|48"):
+            inspect_main([str(ph), "--strict"])
