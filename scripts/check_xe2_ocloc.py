@@ -4,7 +4,8 @@
 
 Runs automatically when `ocloc` is installed and reports an explicit `[SKIP]` notice
 when it is absent (or `[FAIL]` when `--require` / `KROQ_REQUIRE_OCLOC=1` is set).
-Checks both `kernels/xe2/kroq_decode.cl` and `kernels/xe2/kroq_prefill.cl` for:
+Checks `kernels/xe2/kroq_decode.cl`, `kernels/xe2/kroq_prefill.cl`, and all 9 variants
+of `kernels/xe2/kroq_beam_encode_wg_v4.cl` (K=256/512/1024 x inline/inlinecubic/lut) for:
   - SPIR-V 0 `OpCapability Float64` / 0 `OpTypeFloat 64`
   - zero compile warnings
   - zero spill / private / scratch memory in `.ze_info`
@@ -49,20 +50,34 @@ def _output_file(base: pathlib.Path, suffix: str) -> pathlib.Path:
 
 
 def run_check(root: pathlib.Path, ocloc_bin: str, targets: List[str]) -> int:
-    specs = [
-        ("kroq_decode.cl", "-cl-std=CL3.0", 14),
-        ("kroq_prefill.cl", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt", 11),
+    specs: List[Tuple[str, str, str, int]] = [
+        ("kroq_decode.cl", "decode", "-cl-std=CL3.0", 14),
+        ("kroq_prefill.cl", "prefill", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt", 11),
     ]
+    v4_cl = root / "kernels" / "xe2" / "kroq_beam_encode_wg_v4.cl"
+    if v4_cl.is_file():
+        for kb, exp_k in ((256, 5), (512, 5), (1024, 1)):
+            for inline_cb, tag in ((1, "inline"), (2, "inlinecubic"), (0, "lut")):
+                specs.append(
+                    (
+                        "kroq_beam_encode_wg_v4.cl",
+                        f"beam_v4_k{kb}_{tag}",
+                        f"-cl-std=CL3.0 -DK_BEAM={kb} -DUSE_INLINE_CB={inline_cb}",
+                        exp_k,
+                    )
+                )
+
     passed = 0
+    total_kernels = 0
     with tempfile.TemporaryDirectory(prefix="kroq_xe2_ocloc_") as td:
         tmp = pathlib.Path(td)
-        for fname, opts, expected_k in specs:
+        for fname, label, opts, expected_k in specs:
             cl = root / "kernels" / "xe2" / fname
             if not cl.is_file():
                 raise FileNotFoundError(f"Missing OpenCL source: {cl}")
 
             for tgt in targets:
-                spv_base = tmp / f"{cl.stem}_{tgt}_spv"
+                spv_base = tmp / f"{label}_{tgt}_spv"
                 ps = subprocess.run(
                     [
                         ocloc_bin,
@@ -83,17 +98,17 @@ def run_check(root: pathlib.Path, ocloc_bin: str, targets: List[str]) -> int:
                 )
                 if ps.returncode != 0:
                     raise AssertionError(
-                        f"ocloc -spv_only failed for {fname} ({tgt}):\n{ps.stdout}\n{ps.stderr}"
+                        f"ocloc -spv_only failed for {fname} ({label}, {tgt}):\n{ps.stdout}\n{ps.stderr}"
                     )
                 spv_file = _output_file(spv_base, ".spv")
                 cap_f64, type_f64 = check_spv_no_fp64(spv_file.read_bytes())
                 if cap_f64 != 0 or type_f64 != 0:
                     raise AssertionError(
-                        f"FP64 found in SPIR-V for {fname} ({tgt}): "
+                        f"FP64 found in SPIR-V for {fname} ({label}, {tgt}): "
                         f"capabilities={cap_f64}, types={type_f64}"
                     )
 
-                out_base = tmp / f"{cl.stem}_{tgt}"
+                out_base = tmp / f"{label}_{tgt}"
                 pc = subprocess.run(
                     [
                         ocloc_bin,
@@ -113,14 +128,14 @@ def run_check(root: pathlib.Path, ocloc_bin: str, targets: List[str]) -> int:
                 )
                 if pc.returncode != 0:
                     raise AssertionError(
-                        f"ocloc compile failed {fname} ({tgt}):\n{pc.stdout}\n{pc.stderr}"
+                        f"ocloc compile failed {fname} ({label}, {tgt}):\n{pc.stdout}\n{pc.stderr}"
                     )
                 combined = pc.stdout + "\n" + pc.stderr
                 if re.search(r"\bwarning\b", combined, re.I):
-                    raise AssertionError(f"Warnings in {fname} ({tgt}):\n{combined}")
+                    raise AssertionError(f"Warnings in {fname} ({label}, {tgt}):\n{combined}")
                 bin_file = _output_file(out_base, ".bin")
 
-                dis = tmp / f"dis_{cl.stem}_{tgt}"
+                dis = tmp / f"dis_{label}_{tgt}"
                 if dis.exists():
                     shutil.rmtree(dis)
                 dis.mkdir()
@@ -139,35 +154,41 @@ def run_check(root: pathlib.Path, ocloc_bin: str, targets: List[str]) -> int:
                     text=True,
                 )
                 if pd.returncode != 0:
-                    raise AssertionError(f"ocloc disasm failed {fname} ({tgt}):\n{pd.stdout}\n{pd.stderr}")
+                    raise AssertionError(
+                        f"ocloc disasm failed {fname} ({label}, {tgt}):\n{pd.stdout}\n{pd.stderr}"
+                    )
                 ze_path = dis / ".ze_info"
                 if not ze_path.is_file():
-                    raise AssertionError(f"Missing .ze_info for {fname} ({tgt})")
+                    raise AssertionError(f"Missing .ze_info for {fname} ({label}, {tgt})")
                 ze = ze_path.read_text()
-                spills = [int(x) for x in re.findall(r"spill_mem_size\s*:\s*(\d+)", ze)]
-                privs = [int(x) for x in re.findall(r"private_mem_size\s*:\s*(\d+)", ze)]
-                scratch = [int(x) for x in re.findall(r"scratch_size\s*:\s*(\d+)", ze)]
+                spills = [int(x) for x in re.findall(r"(?:spill_mem_size|spill_size)\s*:\s*(\d+)", ze)]
+                privs = [int(x) for x in re.findall(r"(?:private_mem_size|private_size)\s*:\s*(\d+)", ze)]
+                scratch = [int(x) for x in re.findall(r"(?:per_thread_scratch_size|scratch_size)\s*:\s*(\d+)", ze)]
                 if any(x != 0 for x in spills + privs + scratch):
                     raise AssertionError(
-                        f"Non-zero spill/priv/scratch in {fname} ({tgt}): "
+                        f"Non-zero spill/priv/scratch in {fname} ({label}, {tgt}): "
                         f"spill={spills} priv={privs} scratch={scratch}"
                     )
                 if re.search(r"^has_scratch:\s*true\b", ze, re.I | re.M):
-                    raise AssertionError(f"has_scratch: true in {fname} ({tgt})")
+                    raise AssertionError(f"has_scratch: true in {fname} ({label}, {tgt})")
                 asms = list(dis.glob("*.asm"))
                 if len(asms) != expected_k:
                     raise AssertionError(
-                        f"{fname} ({tgt}): expected {expected_k} kernels, got {len(asms)}"
+                        f"{fname} ({label}, {tgt}): expected {expected_k} kernels, got {len(asms)}"
                     )
                 df_hits = sum(len(re.findall(r":df\b", a.read_text())) for a in asms)
                 if df_hits != 0:
-                    raise AssertionError(f"FP64 :df found in {fname} ({tgt})")
+                    raise AssertionError(f"FP64 :df found in {fname} ({label}, {tgt})")
                 print(
-                    f"  [PASS] {fname} [{tgt}]: {len(asms)} kernels, 0 warn, "
+                    f"  [PASS] {fname} ({label}) [{tgt}]: {len(asms)} kernels, 0 warn, "
                     f"0 B spill/priv/scratch, 0 FP64 SPIR-V/ISA"
                 )
                 passed += 1
-    print(f"[PASS] Xe2 ocloc check: {passed} source/target combinations clean")
+                total_kernels += len(asms)
+    print(
+        f"[PASS] Xe2 ocloc check: {passed} source/target combinations "
+        f"({total_kernels} dual-SKU kernels) clean"
+    )
     return 0
 
 
