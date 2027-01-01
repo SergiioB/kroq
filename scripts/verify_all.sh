@@ -64,15 +64,28 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 "${TMP}/test_cuda_emu"
 
 # -----------------------------------------------------------------
-# [4/8] Python package, pytest & CLI entrypoints (kroq-quant / inspect / verify)
+# [4/8] Native C++ Turbo v2 build + Python pytest & CLI entrypoints
 # -----------------------------------------------------------------
-echo "[4/8] Python pytest + CLI end-to-end (kroq-quant, kroq-inspect, kroq-verify)..."
+echo "[4/8] Native C++ Turbo v2 build + Python pytest & CLI end-to-end..."
+g++ -std=c++17 -O3 -Wall -Wextra -Werror -shared -fPIC -fopenmp \
+    "${ROOT}/csrc/kroq_fwht16.cpp" -lm -o "${TMP}/libkroq_fwht16.so"
+g++ -std=c++17 -O3 -Wall -Wextra -Werror -shared -fPIC -fopenmp \
+    "${ROOT}/csrc/kroq_cpu_turbo_v2.cpp" -lm -o "${TMP}/libkroq_cpu_turbo_v2.so"
+if printf '#include <openssl/evp.h>\nint main(){return 0;}\n' | g++ -x c++ - -lcrypto -o /dev/null 2>/dev/null; then
+    g++ -std=c++17 -O3 -Wall -Wextra -Werror -fopenmp -DKROQ_HAVE_OPENSSL=1 \
+        "${ROOT}/csrc/stage5_turbo.cpp" -lcrypto -lm -o "${TMP}/stage5_turbo"
+else
+    g++ -std=c++17 -O3 -Wall -Wextra -Werror -fopenmp \
+        "${ROOT}/csrc/stage5_turbo.cpp" -lm -o "${TMP}/stage5_turbo"
+fi
+export KROQ_NATIVE_LIB_DIR="${TMP}"
 pytest -q "${ROOT}/tests"
 python3 -m kroq.verify_cli --golden-file "${ROOT}/csrc/golden_vectors.json"
 python3 -m kroq.quant_cli --synthetic-smoke --tier iso-zipf --output "${TMP}/smoke_ckpt"
 python3 -m kroq.inspect_cli "${TMP}/smoke_ckpt/model.safetensors" --strict
 python3 -m kroq.verify_cli --golden-file "${ROOT}/csrc/golden_vectors.json" \
     --checkpoint "${TMP}/smoke_ckpt/model.safetensors" --strict
+"${TMP}/stage5_turbo" verify "${TMP}/smoke_ckpt/model.safetensors" - 1
 
 # -----------------------------------------------------------------
 # [5/8] Downstream benchmark harness self-test
@@ -182,7 +195,7 @@ secret_patterns = [
     ("OpenAI/API key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
     ("AWS key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("Private IP", re.compile(r"\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)\b")),
-    ("Personal path", re.compile(r"(?:/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+|C:\\\\Users\\\\|/data/nvme-gen4/|/tmp/(?:kroq_swarm|xe-serve-[A-Za-z0-9._-]+))")),
+    ("Personal path", re.compile(r"(?:/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+|C:\\\\Users\\\\|/data/[a-zA-Z0-9._-]+/|/tmp/(?:kroq_swarm|xe-serve-[A-Za-z0-9._-]+))")),
     ("Email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
 ]
 noncomm_code_pat = re.compile(r"\b(?:MITNC|stq[_-]codec|beamivalice)\b", re.I)

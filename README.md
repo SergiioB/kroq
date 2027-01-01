@@ -1,4 +1,4 @@
-# KroQ — Kronecker-Fisher Trellis Quantization (`KRQ1` / `KRZ1`)
+# KroQ: Kronecker-Fisher Trellis Quantization (`KRQ1` / `KRZ1`)
 
 **Clean-room Apache-2.0 · Fractional `1/8` & `1/16` bpw Trellis Format · C11 + Intel Xe2 + NVIDIA CUDA · 334 Lean 4 Formal Proofs**
 
@@ -56,14 +56,15 @@ For full checkpoint conversion, CUDA/Xe2 compilation, and Hugging Face publishin
 | [`docs/CALIBRATION_GUIDE.md`](docs/CALIBRATION_GUIDE.md) | 2-sided Kronecker-Fisher (`H_x` & fail-closed `D_y`), Lever F, `1/8 bpw` MCKP, Zipf-MCKP, `+0 B` Forward-KL healing |
 | [`docs/CONVERSION_GUIDE.md`](docs/CONVERSION_GUIDE.md) | Installation, `kroq-quant`/`inspect`/`verify` usage, C11/C++20/CUDA/Xe2 build commands, disk verification |
 | [`docs/EVALUATION_METHODOLOGY.md`](docs/EVALUATION_METHODOLOGY.md) | Anti-KLD-only protocol: `sealed6` FP64 KL, paired downstream testing, cross-mode prefill parity gate, honest accounting |
-| [`csrc/`](csrc/) | Portable C11 reference codec (`kroq_ref.{h,c}`), conformance suite (`test_kroq_ref.c`), golden vectors, C++20 verifier (`kroq_verify_cpp20.cpp`), CUDA Viterbi encoder (`kroq_trellis_cuda.cu`) |
-| [`python/kroq/`](python/kroq/) | Pip-installable pure-Python/NumPy codec, quantizer, MCKP allocator, Forward-KL healer, and CLIs (`kroq-quant`, `kroq-inspect`, `kroq-verify`) |
-| [`kernels/xe2/`](kernels/xe2/) | Intel Arc Battlemage Xe2 OpenCL 3.0 kernels (`kroq_decode.cl` 14 kernels, `kroq_prefill.cl` 11 kernels) — `0 B` spill, `0` FP64 on `bmg_g31` & `bmg_g21` |
-| [`kernels/cuda/`](kernels/cuda/) | NVIDIA CUDA SM75–SM120 decode/prefill kernels (`kroq_cuda.cu`: warp-shuffle, `prmt`+`dp4a`, `0x3600` `hfma2`, `IMMA.16832.S8.S8`) + C++17 host emulator (`test_cuda_emu.cpp`) |
+| [`csrc/`](csrc/) | Portable C11 reference codec (`kroq_ref.{h,c}`), conformance suite (`test_kroq_ref.c`), golden vectors, C++20 verifier (`kroq_verify_cpp20.cpp`), CUDA Viterbi encoder (`kroq_trellis_cuda.cu`), and Turbo v2 C++/OpenCL accelerators (`kroq_fwht16.cpp`, `kroq_cpu_turbo_v2.cpp`, `stage5_turbo.cpp`, `kroq_trellis_xe2_ocl_v4.cpp`) |
+| [`python/kroq/`](python/kroq/) | Pip-installable pure-Python/NumPy codec, quantizer, elasticity-weighted MCKP planner (`planner.py`), leak-free 64K calibration collector (`calibration.py`), `KRZ1` Block-256 LDLQ & `alpha_opt` (`quant_v5.py`), Forward-KL healer with EOS nullspace projection (`healer.py`), batched MoE/LPT driver (`turbo.py`, `native.py`), and CLIs (`kroq-quant`, `kroq-inspect`, `kroq-verify`) |
+| [`kernels/xe2/`](kernels/xe2/) | Intel Arc Battlemage Xe2 OpenCL 3.0 kernels (`kroq_decode.cl` 14 kernels, `kroq_prefill.cl` 11 kernels, `kroq_beam_encode_wg_v4.cl` 33 encoder kernels across `K = 256/512/1024`) with `0 B` spill and `0` FP64 on `bmg_g31` and `bmg_g21` (`116` dual-SKU kernels total) |
+| [`kernels/cuda/`](kernels/cuda/) | NVIDIA CUDA SM75 to SM120 decode/prefill kernels (`kroq_cuda.cu`: warp-shuffle, `prmt`+`dp4a`, `0x3600` `hfma2`, `IMMA.16832.S8.S8`) + C++17 host emulator (`test_cuda_emu.cpp`) |
 | [`proofs/`](proofs/) | **334 machine-checked Lean 4.37.1 theorems** across 5 core-only modules (`0 sorry`, `0 admit`, `0 native_decide`, `0` external libs) |
 | [`eval/`](eval/) | Zero-dependency Python downstream evaluation harness (MMLU, ARC-C, GSM8K, `bubblewrap`-sandboxed HumanEval, Wilson 95% CI, exact paired McNemar `p`) |
 | [`benchmarks/`](benchmarks/) | All measured quality, downstream, speed, and parity receipts (`benchmarks/BENCHMARKS.md` + `benchmarks/receipts/*.json`) |
 | [`examples/`](examples/) | Runnable quickstart (`quickstart.py`) and Python → C++20 `linear`/`zipf` round-trip verifier (`verify_cpp20_roundtrip.py`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release and unreleased feature history (including v5.1/v5.2 math upgrades and Turbo v2 native/OpenCL accelerators) |
 
 ---
 
@@ -84,11 +85,11 @@ For full checkpoint conversion, CUDA/Xe2 compilation, and Hugging Face publishin
 
 All figures below come verbatim from JSON receipts in [`benchmarks/receipts/`](benchmarks/receipts/). Full tables, Wilson 95% CIs, paired McNemar `b/c/p` statistics, and caveats are in [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md).
 
-### 1. `LFM3-1.7B` — 6-Domain `sealed6` Pareto, Speed & Complete 4/4 Downstream Parity
+### 1. `LFM3-1.7B`: 6-Domain `sealed6` Pareto, Speed & Complete 4/4 Downstream Parity
 
 - **Matched linear-body Pareto (`24/24` domain wins vs `EXL3-mul1 (KF-calib)`):** Across all four matched linear rates (`4.0`, `3.0`, `2.5`, `2.0 bpw` × 6 domains, `49,104` scored tokens, exact FP64 forward KL), KroQ-v1 beats `EXL3-mul1 (KF-calib)` in every domain (`-21.3%` at `4.0`, `-17.8%` at `3.0`, `-25.2%` at `2.5`, `-24.6%` at `2.0`).
 - **Dual Forward-KL heal (`+0 B`):** Cuts `sealed6` macro KL from `171.44 → 155.90 mnat` (`-9.1%`) at `2.5 bpw` and `353.33 → 295.19 mnat` (`-16.5%`) at `2.0 bpw` with zero bytes added.
-- **Iso-total-bytes `KRZ1` Zipf-MCKP win:** Compressing the `524.3 MB` tied BF16 embedding and reinvesting those bytes into the linear body lets **`KroQ-v1 2.0 bpw + Zipf-MCKP`** (`0.8308 GiB` total, `4.145` linear `eff_bpw`) achieve **`20.68 mnat`** — **`-94.7%`** lower KL than `EXL3-mul1 (KF-calib) 2.0` (`391.30 mnat` at `0.8322* GiB`), and **`-22.7%`** lower KL than `EXL3-mul1 (KF-calib) 4.0` (`26.75 mnat` at `1.1742* GiB`, `29.2%` larger).
+- **Iso-total-bytes `KRZ1` Zipf-MCKP win:** Compressing the `524.3 MB` tied BF16 embedding and reinvesting those bytes into the linear body lets **`KroQ-v1 2.0 bpw + Zipf-MCKP`** (`0.8308 GiB` total, `4.145` linear `eff_bpw`) achieve **`20.68 mnat`** (`-94.7%` lower KL than `EXL3-mul1 (KF-calib) 2.0` at `391.30 mnat` and `0.8322* GiB`, and `-22.7%` lower KL than `EXL3-mul1 (KF-calib) 4.0` at `26.75 mnat` and `1.1742* GiB`, `29.2%` larger).
 
 | `LFM3-1.7B` Checkpoint | Total Size | Linear `eff_bpw` | `sealed6` KL (`mnat`) | `1× B70` `tg512` (tok/s) | MMLU (`1,000`) | ARC-C (`500`) | GSM8K (`300`) | HumanEval (`164`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -103,7 +104,7 @@ All figures below come verbatim from JSON receipts in [`benchmarks/receipts/`](b
 - `*` Under the shared `max_tokens = 1024` cap, BF16 truncates `126/164` HumanEval completions while `3.0` / `2.5 bpw` emit shorter completions (`35` / `38` truncations); this is a truncation-regime artifact rather than a coding-ability gain (see [`benchmarks/BENCHMARKS.md` §3.2](benchmarks/BENCHMARKS.md#32-full-tier-sweep-40-30-25-20--zipf)).
 - **Determinism (`WHOLE` parity):** `5/5` LFM3 tiers pass `20/20` prompts (`max_tokens = 512`) with **`0` token differences across `51,200` tokens** (`graph == graph == eager`).
 
-### 2. `Qwen4-35B-A3B` (MoE) — Unhealed Uniform Baseline vs `EXL3 4.17`
+### 2. `Qwen4-35B-A3B` (MoE): Unhealed Uniform Baseline vs `EXL3 4.17`
 
 | Checkpoint (`1×` / `2×` Pro B70) | Disk (`GiB`) | 1× VRAM (`GiB`) | 6-Domain PPL (ΔNLL vs EXL3) | 1× `pp2048` | 1× `tg128` | 2× tp2 `tg128` | 2× tp2 `C16` |
 |---|---:|---:|---|---:|---:|---:|---:|
@@ -125,11 +126,11 @@ Tracked transparently in [`benchmarks/receipts/pending_cells.json`](benchmarks/r
 
 ## Prior Art & Acknowledgements
 
-KroQ is a clean-room Apache-2.0 implementation that builds on foundational open research and OSS work — see [`PROVENANCE.md`](PROVENANCE.md) for the complete lineage table:
-- **QuIP#** (Tseng et al., ICML 2024) — randomized Hadamard incoherence preprocessing.
-- **QTIP** (Tseng et al., NeurIPS 2024) — compute-generated trellis-coded LLM quantization.
-- **ExLlamaV3** (turboderp, MIT) — interoperable `mul1` LCG hash (`0x83DCD12D`) and `16×16` MMA tile layout (`perm_a`/`perm_i`).
-- **GPTQ / LDLQ** (Frantar et al., ICLR 2023; Chee et al., NeurIPS 2023) & **FITQ** — Hessian/Fisher-weighted quantization and rate allocation.
+KroQ is a clean-room Apache-2.0 implementation that builds on foundational open research and OSS work (see [`PROVENANCE.md`](PROVENANCE.md) for the complete lineage table):
+- **QuIP#** (Tseng et al., ICML 2024): randomized Hadamard incoherence preprocessing.
+- **QTIP** (Tseng et al., NeurIPS 2024): compute-generated trellis-coded LLM quantization.
+- **ExLlamaV3** (turboderp, MIT): interoperable `mul1` LCG hash (`0x83DCD12D`) and `16×16` MMA tile layout (`perm_a`/`perm_i`).
+- **GPTQ / LDLQ** (Frantar et al., ICLR 2023; Chee et al., NeurIPS 2023) & **FITQ**: Hessian/Fisher-weighted quantization and rate allocation.
 
 ---
 

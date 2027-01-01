@@ -79,3 +79,23 @@ $$\mathrm{KL}\!\left(P_{\text{teacher}} \,\|\, P_{\text{student}}\right)$$
 ## 6. Large-`K` Memory Safety
 
 For wide projections (`max(n_out, k_in) >= 12288`, such as 30B+ MLP `down_proj` layers), run OAS shrinkage and LDL/Cholesky factorizations in host CPU FP64 to avoid GPU VRAM spikes during calibration, and never overlap two 30B+ quantization jobs on a 64 GB RAM host.
+
+---
+
+## 7. v5.1/v5.2 Calibration, Planning & Healing Upgrades
+
+The following parameterized CPU-verifiable modules extend the baseline pipeline while keeping the canonical `KRQ1`/`KRZ1` wire ABI unchanged:
+
+1. **Leak-free 64K multi-domain calibration collector ([`python/kroq/calibration.py`](../python/kroq/calibration.py)):**
+   - Packs balanced `128 x 512` (`65,536` tokens) multi-domain sequences (`V52_64K_DOMAIN_SEQ_COUNTS`) in deterministic round-robin order and enforces an automated `0/0` 8-gram overlap guard (`verify_zero_ngram_overlap`) plus train-split metadata validation (`validate_source_split_metadata`).
+   - Streams FP64 `H_x` and `H_lmhead` accumulations into compact FP16 upper-triangle caches (`UpperTriHessianAccumulator`), applies diagonal-preserving OAS shrinkage (`DEFAULT_SIGMA_REG = 0.025` in `"adaptive"`/`"none"` modes, capped at `0.005` or `0.010` when `cond_diag > 1e5` in `"calibrated"` mode, with `DEFAULT_HDOWN_EB_PRIOR = 1536.0`), and filters dead channels (`d > 1e-12`) in `compute_hessian_cond_diag`.
+2. **Elasticity-weighted multi-domain RD-calibrated MCKP planner ([`python/kroq/planner.py`](../python/kroq/planner.py)):**
+   - `solve_elasticity_mckp_v52` takes any parameterized `ModelGeometry` and routing mass `[L, D, E]`, applies per-domain elasticity weights (`domain_elasticity_w`), enforces `down_proj` boost plus a hard `down_proj >= 2.50 bpw` floor (`min_down_n16 >= 40`), accounts for BF16 HC/shared spines, and supports `hybrid_fullattn_bf16` (lossless BF16 `.self_attn.` paired with INT8-g128 `.linear_attn.`).
+3. **Closed-form `alpha_opt` variance scale and `KRZ1` Block-256 `H_lmhead`-LDLQ ([`python/kroq/quant_v5.py`](../python/kroq/quant_v5.py)):**
+   - `compute_low_bpw_alpha_opt` computes a closed-form `H_x`-weighted blend of MMSE and variance-preserving scales clamped to `[0.99, 1.035]` (intended for `bpw <= 3.5`) and folds it directly into FP16 `svh` (`apply_alpha_opt_to_svh`, `+0 B`).
+   - `quantize_zipf_lmhead_ldlq` quantizes `[V, K]` vocabulary heads into canonical `KRZ1` using Block-256 `H_lmhead`-LDLQ error feedback, Zipf-MCKP per-row tiering with hard-pinned anchor/EOS tokens (`build_zipf_mckp_row_n16s`), and `H_lmhead`-weighted FP16 `row_scale` polish (`0-ULP` verified).
+4. **EOS-nullspace Forward-KL healing and relative WT2/val guard ([`python/kroq/healer.py`](../python/kroq/healer.py)):**
+   - `project_grad_h_eos_invariant` applies an exact output-space QR projection that removes both `eos_cent` and `eos_rawlp` anchor drift without extra backward passes.
+   - `separated_rms_dual_scale_step` separates dense and routed RMS normalization for dual `(svh, suh)` FP16 trust-region updates while tying `gate_proj.suh == up_proj.suh`.
+   - `check_fkl_wt2_guard` enforces a relative WT2 regression cap of `max(1.5, 0.025 * pre_kl)` mnat and `eos_limit <= 0.145`.
+
