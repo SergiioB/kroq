@@ -57,6 +57,7 @@ from kroq import (
     simulate_lpt_balance,
     solve_elasticity_mckp_v52,
     solve_minimax_b1plus_batch,
+    solve_minimax_b1plus_batch_numpy,
     split_moe_expert_jobs,
     unpack_batch_n16,
     unpack_upper_tri_fp16,
@@ -178,6 +179,25 @@ def test_elasticity_mckp_v52_tiers_floors_and_hybrid_spine() -> None:
     with pytest.raises(ValueError, match="min possible"):
         solve_elasticity_mckp_v52(geom, mass, tier="3.50", target_no_embed_bytes=1024)
 
+    # hybrid_fullattn_bf16 must fail closed on unrecognized dense stems outside .self_attn./.linear_attn.
+    bad_dense = dict(geom.dense_projs)
+    bad_dense["model.language_model.layers.0.weird_proj"] = (1024, 1024)
+    bad_geom = ModelGeometry(
+        num_layers=geom.num_layers,
+        num_experts=geom.num_experts,
+        hidden_size=geom.hidden_size,
+        moe_inter=geom.moe_inter,
+        vocab_size=geom.vocab_size,
+        dense_projs=bad_dense,
+        n_hc_modules=geom.n_hc_modules,
+        hc_bf16_bytes_per_module=geom.hc_bf16_bytes_per_module,
+        hc_i8_g32_bytes_per_module=geom.hc_i8_g32_bytes_per_module,
+        passthrough_other_text_bytes=geom.passthrough_other_text_bytes,
+        passthrough_embed_bytes=geom.passthrough_embed_bytes,
+    )
+    with pytest.raises(ValueError, match="hybrid_fullattn_bf16 requires dense attention stem"):
+        solve_elasticity_mckp_v52(bad_geom, mass, tier="5.40")
+
 
 # =========================================================================
 # 2. Leak-free multi-domain 64K calibration collector & 8-gram overlap guard
@@ -247,6 +267,14 @@ def test_multidomain_calib_pack_zero_ngram_guard_and_oas() -> None:
     # d > 1e-12 dead-channel guard ignores exact zeros on diagonal
     h_dead = np.diag([10.0, 2.0, 0.0, 1e-15]).astype(np.float64)
     assert compute_hessian_cond_diag(h_dead) == pytest.approx(5.0, rel=1e-6)
+
+    # pack_upper_tri_fp16 fails closed on non-finite or non-square inputs
+    h_nan = np.eye(8, dtype=np.float32)
+    h_nan[0, 1] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        pack_upper_tri_fp16(h_nan)
+    with pytest.raises(ValueError, match="square"):
+        pack_upper_tri_fp16(np.ones((4, 8), dtype=np.float32))
 
     h_shrunk, eff_sreg, oas_info = apply_oas_shrinkage_and_cond_guard(
         fin["H"], oas_mode="calibrated", oas_n_tokens=65536, sigma_reg=DEFAULT_SIGMA_REG
@@ -665,3 +693,269 @@ def test_xe2_ocloc_dual_sku_zero_spill_if_installed() -> None:
     if "[SKIP]" not in proc.stdout:
         assert "0 warn, 0 B spill/priv/scratch, 0 FP64 SPIR-V/ISA" in proc.stdout
         assert "(116 dual-SKU kernels) clean" in proc.stdout
+
+
+# =========================================================================
+# 8. Fail-closed & parity regression tests
+# =========================================================================
+def test_stage5_turbo_fail_closed_krz1_and_passthrough(tmp_path: Path) -> None:
+    stage5_bin = find_native_artifact("stage5_turbo")
+    if stage5_bin is None:
+        pytest.skip("stage5_turbo binary not built")
+
+    rng = np.random.default_rng(777)
+    vocab, k_in = 64, 256
+    w_lm = (rng.standard_normal((vocab, k_in)) * 0.04).astype(np.float32)
+    row_n16 = build_zipf_mckp_row_n16s(
+        vocab, tier_n16=(48, 64, 80), tier_counts=(32, 16, 16), anchor_ids=(0, 63)
+    )
+    krz_tensors, _, _ = quantize_zipf_lmhead_ldlq(
+        w_lm, None, row_n16, use_ldlq=False, row_scale_polish=False, beam_width=8, chunk_rows=64
+    )
+    passthrough = rng.standard_normal((32,)).astype(np.float32)
+
+    base_tensors = dict(krz_tensors)
+    base_tensors["model.norm.weight"] = passthrough
+
+    ckpt_ok = tmp_path / "ok.safetensors"
+    src_ok = tmp_path / "src_ok.safetensors"
+    save_safetensors_mixed(ckpt_ok, base_tensors)
+    save_safetensors_mixed(src_ok, {"model.norm.weight": passthrough})
+
+    ok_res = run_stage5_turbo_verify(ckpt_ok, src_path=src_ok, full_unpack=True, bin_path=stage5_bin)
+    assert ok_res["returncode"] == 0, f"valid checkpoint failed:\n{ok_res['stdout']}\n{ok_res['stderr']}"
+    assert ok_res["krz1_tiles"] == vocab * (k_in // 256)
+    assert ok_res["passthrough_verified"] == 1 and ok_res["passthrough_bad"] == 0
+
+    # Missing declared non-empty KRZ1 tier payload must fail closed
+    t_missing_tier = dict(base_tensors)
+    del t_missing_tier["lm_head.kroq_zipf.tier_0.payload"]
+    ckpt_missing_tier = tmp_path / "missing_tier.safetensors"
+    save_safetensors_mixed(ckpt_missing_tier, t_missing_tier)
+    res_mt = run_stage5_turbo_verify(ckpt_missing_tier, src_path=None, full_unpack=True, bin_path=stage5_bin)
+    assert res_mt["returncode"] != 0
+    assert res_mt["krq1_bad"] >= 1
+
+    # Invalid KRZ1 wire_ver != 1 must fail closed
+    t_bad_ver = dict(base_tensors)
+    bad_hdr = base_tensors["lm_head.kroq_zipf.header"].copy()
+    bad_hdr[1] = np.uint32(2)
+    t_bad_ver["lm_head.kroq_zipf.header"] = bad_hdr
+    ckpt_bad_ver = tmp_path / "bad_ver.safetensors"
+    save_safetensors_mixed(ckpt_bad_ver, t_bad_ver)
+    res_bv = run_stage5_turbo_verify(ckpt_bad_ver, src_path=None, full_unpack=True, bin_path=stage5_bin)
+    assert res_bv["returncode"] != 0
+
+    # Missing required KRZ1 companion tensor (row_scale) must fail closed
+    t_missing_rs = dict(base_tensors)
+    del t_missing_rs["lm_head.kroq_zipf.row_scale"]
+    ckpt_missing_rs = tmp_path / "missing_rs.safetensors"
+    save_safetensors_mixed(ckpt_missing_rs, t_missing_rs)
+    res_mrs = run_stage5_turbo_verify(ckpt_missing_rs, src_path=None, full_unpack=True, bin_path=stage5_bin)
+    assert res_mrs["returncode"] != 0
+
+    # Non-finite FP16 row_scale (NaN = 0x7E00) must fail closed
+    t_nan_rs = dict(base_tensors)
+    nan_rs = base_tensors["lm_head.kroq_zipf.row_scale"].copy()
+    nan_rs[0] = np.uint16(0x7E00)
+    t_nan_rs["lm_head.kroq_zipf.row_scale"] = nan_rs
+    ckpt_nan_rs = tmp_path / "nan_rs.safetensors"
+    save_safetensors_mixed(ckpt_nan_rs, t_nan_rs)
+    res_nrs = run_stage5_turbo_verify(ckpt_nan_rs, src_path=None, full_unpack=True, bin_path=stage5_bin)
+    assert res_nrs["returncode"] != 0
+    assert res_nrs["krz1_nonfinite"] >= 1
+
+    # Nonexistent src_path must fail closed
+    res_no_src = run_stage5_turbo_verify(
+        ckpt_ok, src_path=tmp_path / "does_not_exist_src_dir", full_unpack=True, bin_path=stage5_bin
+    )
+    assert res_no_src["returncode"] != 0
+
+    # Valid src_path with 0 matching passthrough tensors must fail closed
+    src_empty_match = tmp_path / "src_mismatch.safetensors"
+    save_safetensors_mixed(src_empty_match, {"unrelated.tensor": passthrough})
+    res_zero_pt = run_stage5_turbo_verify(
+        ckpt_ok, src_path=src_empty_match, full_unpack=True, bin_path=stage5_bin
+    )
+    assert res_zero_pt["returncode"] != 0
+    assert res_zero_pt["passthrough_verified"] == 0
+    assert res_zero_pt["passthrough_bad"] >= 1
+
+    # Corrupt/unparseable src_path must fail closed
+    src_corrupt = tmp_path / "src_corrupt.safetensors"
+    src_corrupt.write_bytes(b"not a valid safetensors file")
+    res_corrupt = run_stage5_turbo_verify(
+        ckpt_ok, src_path=src_corrupt, full_unpack=True, bin_path=stage5_bin
+    )
+    assert res_corrupt["returncode"] != 0
+
+
+def test_check_fkl_wt2_guard_fail_closed_nonfinite() -> None:
+    nan = float("nan")
+    inf = float("inf")
+
+    ok, msg = check_fkl_wt2_guard(
+        {"forward_kl_mnat": 100.0, "eos_worst_combined": 0.08},
+        {"forward_kl_mnat": nan, "eos_worst_combined": nan},
+        val_pre={"eos_worst_combined": 0.08},
+        val_post={"eos_worst_combined": nan},
+    )
+    assert not ok and "non-finite" in msg
+
+    ok_pre_inf, msg_pre_inf = check_fkl_wt2_guard(
+        {"forward_kl_mnat": inf, "eos_worst_combined": 0.08},
+        {"forward_kl_mnat": 1000.0, "eos_worst_combined": 0.08},
+    )
+    assert not ok_pre_inf and "non-finite" in msg_pre_inf
+
+    ok_post_inf, msg_post_inf = check_fkl_wt2_guard(
+        {"forward_kl_mnat": 100.0, "eos_worst_combined": 0.08},
+        {"forward_kl_mnat": inf, "eos_worst_combined": 0.08},
+    )
+    assert not ok_post_inf and "non-finite" in msg_post_inf
+
+    ok_val_nan, msg_val_nan = check_fkl_wt2_guard(
+        {"forward_kl_mnat": 100.0, "eos_worst_combined": 0.08},
+        {"forward_kl_mnat": 100.0, "eos_worst_combined": 0.08},
+        val_pre={"eos_worst_combined": 0.08},
+        val_post={"eos_worst_combined": nan},
+    )
+    assert not ok_val_nan and "non-finite" in msg_val_nan
+
+    ok_val_inf, msg_val_inf = check_fkl_wt2_guard(
+        {"forward_kl_mnat": 100.0, "eos_worst_combined": 0.08},
+        {"forward_kl_mnat": 100.0, "eos_worst_combined": 0.08},
+        val_pre={"eos_worst_combined": inf},
+        val_post={"eos_worst_combined": 0.08},
+    )
+    assert not ok_val_inf and "non-finite" in msg_val_inf
+
+    ok_cap_nan, msg_cap_nan = check_fkl_wt2_guard(
+        {"forward_kl_mnat": 100.0, "eos_worst_combined": 0.08},
+        {"forward_kl_mnat": 100.0, "eos_worst_combined": 0.08},
+        max_wt2_kl_regress=nan,
+    )
+    assert not ok_cap_nan and "non-finite" in msg_cap_nan
+
+
+def test_solve_minimax_b1plus_batch_k_bucket_parity(tmp_path: Path) -> None:
+    mass = _make_routing_mass(num_layers=4, num_domains=6, num_experts=16)
+    allowed = [32, 40, 48, 56, 64]
+    targets = [2.75, 3.0, 3.25, 3.5]
+    missing_so = tmp_path / "nonexistent_libkroq_cpu_turbo_v2.so"
+    has_native = find_native_artifact("libkroq_cpu_turbo_v2.so") is not None
+
+    for n_buckets in (2, 3, 4):
+        n16_py, obj_py = solve_minimax_b1plus_batch(
+            mass, allowed, targets, n_buckets=n_buckets, so_path=missing_so
+        )
+        n16_np, obj_np = solve_minimax_b1plus_batch_numpy(
+            mass, allowed, targets, n_buckets=n_buckets
+        )
+        assert np.array_equal(n16_py, n16_np)
+        assert np.allclose(obj_py, obj_np, rtol=1e-12, atol=1e-12)
+
+        for lidx, tgt in enumerate(targets):
+            uniq_buckets = len(set(n16_py[lidx].tolist()))
+            assert uniq_buckets <= n_buckets, (
+                f"n_buckets={n_buckets} violated on layer {lidx}: got {uniq_buckets} unique rungs"
+            )
+            assert float(np.mean(n16_py[lidx]) / 16.0) <= tgt + 1e-6
+
+        if has_native:
+            n16_cpp, obj_cpp = solve_minimax_b1plus_batch(mass, allowed, targets, n_buckets=n_buckets)
+            assert np.array_equal(n16_cpp, n16_py), (
+                f"C++ vs NumPy k-bucket DP mismatch for n_buckets={n_buckets}"
+            )
+            assert np.allclose(obj_cpp, obj_py, rtol=1e-12, atol=1e-12)
+
+    with pytest.raises(ValueError, match="n_buckets"):
+        solve_minimax_b1plus_batch(mass, allowed, targets, n_buckets=0, so_path=missing_so)
+
+
+def test_qep_woodbury_and_cov_fail_closed_nonfinite() -> None:
+    rng = np.random.default_rng(515)
+    w_ref = rng.standard_normal((32, 64)).astype(np.float32)
+    x_ref = rng.standard_normal((24, 64)).astype(np.float32)
+    x_q = (x_ref + 0.05 * rng.standard_normal((24, 64))).astype(np.float32)
+
+    # Woodbury branch (M < K): NaN in x_ref must fail closed cleanly with applied=0.0
+    x_ref_nan = x_ref.copy()
+    x_ref_nan[0, 0] = np.nan
+    w_out, meta = compute_qep_w_eff_from_acts(w_ref, x_ref_nan, x_q, gamma=0.5, ridge_rel=1e-2)
+    assert meta["applied"] == 0.0 and meta["rel_shift"] == 0.0 and meta["clamped"] == 0.0
+    assert np.all(np.isfinite(w_out))
+    assert np.array_equal(w_out, w_ref)
+
+    # Woodbury branch: Inf in x_q must fail closed cleanly
+    x_q_inf = x_q.copy()
+    x_q_inf[1, 3] = np.inf
+    w_out2, meta2 = compute_qep_w_eff_from_acts(w_ref, x_ref, x_q_inf, gamma=0.5, ridge_rel=1e-2)
+    assert meta2["applied"] == 0.0 and np.all(np.isfinite(w_out2)) and np.array_equal(w_out2, w_ref)
+
+    # Woodbury branch: all-zero x_q (diag_mean == 0) must fail closed cleanly
+    w_out3, meta3 = compute_qep_w_eff_from_acts(
+        w_ref, x_ref, np.zeros_like(x_q), gamma=0.5, ridge_rel=1e-2
+    )
+    assert meta3["applied"] == 0.0 and np.all(np.isfinite(w_out3)) and np.array_equal(w_out3, w_ref)
+
+    # Covariance branch: NaN in covariance must fail closed cleanly
+    h_q = np.eye(64, dtype=np.float64)
+    c_nan = h_q.copy()
+    c_nan[2, 2] = np.nan
+    w_cov, meta_cov = compute_qep_w_eff_from_cov(w_ref, h_q, c_nan, gamma=0.5, ridge_rel=1e-2)
+    assert meta_cov["applied"] == 0.0 and np.all(np.isfinite(w_cov)) and np.array_equal(w_cov, w_ref)
+
+    # Non-finite weight matrix W raises ValueError in both entrypoints
+    w_nan = w_ref.copy()
+    w_nan[0, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_qep_w_eff_from_acts(w_nan, x_ref, x_q)
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_qep_w_eff_from_cov(w_nan, h_q, h_q)
+
+
+def test_separated_rms_dual_scale_step_fail_closed_fp16_overflow() -> None:
+    import warnings
+
+    # FP16 max svh stepped upward must fail closed with ValueError and no overflow RuntimeWarning
+    g_svh = {"layers.0.self_attn.q_proj": np.full((16,), -1.0, dtype=np.float32)}
+    init_svh = {"layers.0.self_attn.q_proj": np.full((16,), 65504.0, dtype=np.float16)}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="FP16 overflow"):
+            separated_rms_dual_scale_step(
+                g_svh, init_svh, init_svh, split_dense_routed=True, lr_dense=0.05
+            )
+        overflow_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert not overflow_warns
+
+    # Non-positive svh must fail closed
+    init_zero = {"layers.0.self_attn.q_proj": np.zeros((16,), dtype=np.float16)}
+    with pytest.raises(ValueError, match="non-positive"):
+        separated_rms_dual_scale_step(
+            g_svh, init_zero, init_zero, split_dense_routed=True, lr_dense=1e-3
+        )
+
+    # FP16 overflow on suh must fail closed, while valid signed FP16 suh succeeds
+    g_suh = {"layers.0.self_attn.q_proj": np.full((16,), -1.0, dtype=np.float32)}
+    init_svh_ok = {"layers.0.self_attn.q_proj": np.ones((16,), dtype=np.float16)}
+    init_suh_ovf = {"layers.0.self_attn.q_proj": np.full((16,), -65504.0, dtype=np.float16)}
+    with pytest.raises(ValueError, match="FP16 overflow"):
+        separated_rms_dual_scale_step(
+            g_svh, init_svh_ok, init_svh_ok,
+            grads_suh=g_suh, best_suh=init_suh_ovf, init_suh=init_suh_ovf,
+            split_dense_routed=True, lr_dense=0.05, lr_suh_mult=1.0,
+        )
+
+    init_suh_signed = {
+        "layers.0.self_attn.q_proj": np.array([-1.0, 1.0] * 8, dtype=np.float16)
+    }
+    _, cand_suh, _ = separated_rms_dual_scale_step(
+        g_svh, init_svh_ok, init_svh_ok,
+        grads_suh=g_suh, best_suh=init_suh_signed, init_suh=init_suh_signed,
+        split_dense_routed=True, lr_dense=5e-3, lr_suh_mult=0.5,
+    )
+    assert cand_suh is not None
+    assert np.all(np.isfinite(cand_suh["layers.0.self_attn.q_proj"]))
+    assert np.all(cand_suh["layers.0.self_attn.q_proj"].astype(np.float32) != 0.0)

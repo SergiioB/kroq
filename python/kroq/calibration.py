@@ -311,6 +311,10 @@ def apply_oas_shrinkage_and_cond_guard(
 def pack_upper_tri_fp16(h_mat: np.ndarray) -> Tuple[np.ndarray, float]:
     """Pack a symmetric [D, D] matrix into normalized FP16 upper triangle + float32 scale."""
     h = np.asarray(h_mat, dtype=np.float32)
+    if h.ndim != 2 or h.shape[0] != h.shape[1]:
+        raise ValueError(f"pack_upper_tri_fp16 expected square 2D matrix, got shape {h.shape}")
+    if not np.all(np.isfinite(h)):
+        raise ValueError("pack_upper_tri_fp16 rejected non-finite (NaN/Inf) matrix")
     h = 0.5 * (h + h.T)
     amax = float(np.max(np.abs(h))) if h.size else 0.0
     scale = max(amax / 32768.0, 1e-12)

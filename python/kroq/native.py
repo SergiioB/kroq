@@ -438,6 +438,149 @@ def batch_cholesky_ldl16(
     return out_lin_t, status
 
 
+def _solve_k_bucket_dp_numpy(
+    weights: np.ndarray,
+    rungs_f: np.ndarray,
+    rungs_c: np.ndarray,
+    d_r: np.ndarray,
+    target_avg_bpw: float,
+    n_buckets: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact pure-NumPy mirror of C++ solve_k_bucket_dp_c enforcing <= n_buckets contiguous tiers."""
+    n_exp = int(weights.shape[0])
+    order = np.argsort(-weights, kind="stable")
+    prefix_w = np.empty((n_exp + 1,), dtype=np.float64)
+    prefix_w[0] = 0.0
+    np.cumsum(weights[order], out=prefix_w[1:])
+
+    t_clamped = float(np.clip(target_avg_bpw, rungs_f[0], rungs_f[-1]))
+    target_bits = t_clamped * float(n_exp)
+
+    sw = prefix_w[None, :] - prefix_w[:n_exp, None]
+    idx_col = np.arange(n_exp + 1, dtype=np.float64)[None, :]
+    idx_row = np.arange(n_exp, dtype=np.float64)[:, None]
+    sc = idx_col - idx_row
+    sw_d = sw[:, :, None] * d_r[None, None, :]
+    inf = 1e100
+    k_max = int(n_buckets)
+
+    def _dp_for_lam(lam: float) -> Tuple[float, List[Tuple[int, int, int]]]:
+        costs = sw_d + (lam * sc[:, :, None]) * rungs_f[None, None, :]
+        r_mat = np.argmin(costs, axis=2)
+        c_mat = np.take_along_axis(costs, r_mat[:, :, None], axis=2)[:, :, 0]
+
+        dp = np.full((k_max + 1, n_exp + 1), inf, dtype=np.float64)
+        back_j = np.zeros((k_max + 1, n_exp + 1), dtype=np.int32)
+        back_r = np.zeros((k_max + 1, n_exp + 1), dtype=np.int32)
+        dp[0, 0] = 0.0
+        for k in range(1, k_max + 1):
+            dp_prev = dp[k - 1]
+            for i in range(1, n_exp + 1):
+                prev = dp_prev[:i]
+                cand = np.where(prev < inf * 0.5, prev + c_mat[:i, i], inf)
+                best_j = int(np.argmin(cand))
+                best_v = float(cand[best_j])
+                if best_v < inf:
+                    dp[k, i] = best_v
+                    back_j[k, i] = best_j
+                    back_r[k, i] = int(r_mat[best_j, i])
+                else:
+                    dp[k, i] = inf
+                    back_j[k, i] = 0
+                    back_r[k, i] = int(r_mat[0, i])
+
+        segs: List[Tuple[int, int, int]] = []
+        cur = n_exp
+        bu = 0.0
+        for k in range(k_max, 0, -1):
+            j = int(back_j[k, cur])
+            r_id = int(back_r[k, cur])
+            if cur > j:
+                segs.append((j, cur, r_id))
+                bu += float(cur - j) * float(rungs_f[r_id])
+            cur = j
+        return bu, segs
+
+    lo, hi = 0.0, 1.0
+    while hi < 1e30:
+        bu, _ = _dp_for_lam(hi)
+        if bu <= target_bits + 1e-9:
+            break
+        hi *= 2.0
+    for _ in range(44):
+        mid = 0.5 * (lo + hi)
+        bu, _ = _dp_for_lam(mid)
+        if bu > target_bits + 1e-9:
+            lo = mid
+        else:
+            hi = mid
+    _, segs = _dp_for_lam(hi)
+    out_n16 = np.empty((n_exp,), dtype=np.int32)
+    out_d = np.empty((n_exp,), dtype=np.float64)
+    for seg_a, seg_b, r_id in segs:
+        idx_slice = order[seg_a:seg_b]
+        out_n16[idx_slice] = rungs_c[r_id]
+        out_d[idx_slice] = d_r[r_id]
+    return out_n16, out_d
+
+
+def solve_minimax_b1plus_batch_numpy(
+    mass_all: np.ndarray,
+    allowed_n16: Sequence[int],
+    target_bpws: Sequence[float],
+    *,
+    alpha_eb: float = 0.08,
+    beta_max: float = 0.15,
+    eta: float = 1.15,
+    n_iters: int = 18,
+    n_buckets: int = 4,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy exact reference for multi-domain minimax k-bucket DP expert bit allocation."""
+    mass_c = np.ascontiguousarray(mass_all, dtype=np.float64)
+    if mass_c.ndim != 3:
+        raise ValueError(f"Expected mass_all [L, D, E], got {mass_c.shape}")
+    n_layers, n_dom, n_exp = mass_c.shape
+    if n_layers <= 0 or n_dom <= 0 or n_exp <= 0:
+        raise ValueError(f"mass_all dimensions must be positive, got {mass_c.shape}")
+    if int(n_buckets) <= 0:
+        raise ValueError(f"n_buckets must be >= 1, got {n_buckets}")
+    rungs_c = np.ascontiguousarray(sorted(set(int(x) for x in allowed_n16)), dtype=np.int32)
+    if rungs_c.size == 0:
+        raise ValueError("allowed_n16 must be non-empty")
+    tgt_c = np.ascontiguousarray(target_bpws, dtype=np.float64).reshape(n_layers)
+
+    rd_bpws = np.array([1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0], dtype=np.float64)
+    rd_logd = np.array([-1.084208, -1.617761, -2.142297, -2.766213, -3.377209, -3.998070, -4.602049])
+    rungs_f = rungs_c.astype(np.float64) / 16.0
+    d_r = np.exp(np.interp(rungs_f, rd_bpws, rd_logd))
+    out_n16 = np.empty((n_layers, n_exp), dtype=np.int32)
+    out_obj = np.empty((n_layers,), dtype=np.float64)
+    for lidx in range(n_layers):
+        m_mat = np.maximum(mass_c[lidx], 0.0)
+        m_mat = m_mat / np.maximum(m_mat.sum(axis=1, keepdims=True), 1e-30)
+        m_env = m_mat.max(axis=0)
+        m_env = m_env / max(float(m_env.sum()), 1e-30)
+        pi = np.full((n_dom,), 1.0 / n_dom, dtype=np.float64)
+        best_worst = float("inf")
+        best_n16 = np.full((n_exp,), int(rungs_c[0]), dtype=np.int32)
+        for _ in range(int(n_iters)):
+            mix = pi @ m_mat
+            w_e = (1.0 - alpha_eb) * ((1.0 - beta_max) * mix + beta_max * m_env) + alpha_eb / n_exp
+            cur_n16, d_e = _solve_k_bucket_dp_numpy(
+                w_e, rungs_f, rungs_c, d_r, float(tgt_c[lidx]), int(n_buckets)
+            )
+            l_d = m_mat @ d_e
+            worst_obj = float((1.0 - alpha_eb) * l_d.max() + alpha_eb * d_e.mean())
+            if worst_obj < best_worst:
+                best_worst = worst_obj
+                best_n16 = cur_n16.copy()
+            pi = pi * np.exp(eta * (l_d / max(float(l_d.mean()), 1e-30) - 1.0))
+            pi /= pi.sum()
+        out_n16[lidx] = best_n16
+        out_obj[lidx] = best_worst
+    return out_n16, out_obj
+
+
 def solve_minimax_b1plus_batch(
     mass_all: np.ndarray,
     allowed_n16: Sequence[int],
@@ -455,7 +598,13 @@ def solve_minimax_b1plus_batch(
     if mass_c.ndim != 3:
         raise ValueError(f"Expected mass_all [L, D, E], got {mass_c.shape}")
     n_layers, n_dom, n_exp = mass_c.shape
+    if n_layers <= 0 or n_dom <= 0 or n_exp <= 0:
+        raise ValueError(f"mass_all dimensions must be positive, got {mass_c.shape}")
+    if int(n_buckets) <= 0:
+        raise ValueError(f"n_buckets must be >= 1, got {n_buckets}")
     rungs_c = np.ascontiguousarray(sorted(set(int(x) for x in allowed_n16)), dtype=np.int32)
+    if rungs_c.size == 0:
+        raise ValueError("allowed_n16 must be non-empty")
     tgt_c = np.ascontiguousarray(target_bpws, dtype=np.float64).reshape(n_layers)
     lib = _load_cpu_turbo_lib(so_path)
     if lib is not None:
@@ -479,50 +628,16 @@ def solve_minimax_b1plus_batch(
         )
         return out_n16, out_obj
 
-    # Pure-NumPy fallback matching the C++ minimax exponentiated-gradient objective
-    rd_bpws = np.array([1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0], dtype=np.float64)
-    rd_logd = np.array([-1.084208, -1.617761, -2.142297, -2.766213, -3.377209, -3.998070, -4.602049])
-    rungs_f = rungs_c.astype(np.float64) / 16.0
-    d_r = np.exp(np.interp(rungs_f, rd_bpws, rd_logd))
-    out_n16 = np.empty((n_layers, n_exp), dtype=np.int32)
-    out_obj = np.empty((n_layers,), dtype=np.float64)
-    for lidx in range(n_layers):
-        m_mat = np.maximum(mass_c[lidx], 0.0)
-        m_mat = m_mat / np.maximum(m_mat.sum(axis=1, keepdims=True), 1e-30)
-        m_env = m_mat.max(axis=0)
-        m_env = m_env / max(float(m_env.sum()), 1e-30)
-        pi = np.full((n_dom,), 1.0 / n_dom, dtype=np.float64)
-        best_worst = float("inf")
-        best_n16 = np.full((n_exp,), int(rungs_c[0]), dtype=np.int32)
-        target_bits = float(np.clip(tgt_c[lidx], rungs_f[0], rungs_f[-1])) * n_exp
-        for _ in range(int(n_iters)):
-            mix = pi @ m_mat
-            w_e = (1.0 - alpha_eb) * ((1.0 - beta_max) * mix + beta_max * m_env) + alpha_eb / n_exp
-            lo, hi = 0.0, 1.0
-            while hi < 1e30:
-                idx = np.argmin(w_e[:, None] * d_r[None, :] + hi * rungs_f[None, :], axis=1)
-                if float(rungs_f[idx].sum()) <= target_bits + 1e-9:
-                    break
-                hi *= 2.0
-            for _ in range(44):
-                mid = 0.5 * (lo + hi)
-                idx = np.argmin(w_e[:, None] * d_r[None, :] + mid * rungs_f[None, :], axis=1)
-                if float(rungs_f[idx].sum()) > target_bits + 1e-9:
-                    lo = mid
-                else:
-                    hi = mid
-            idx = np.argmin(w_e[:, None] * d_r[None, :] + hi * rungs_f[None, :], axis=1)
-            d_e = d_r[idx]
-            l_d = m_mat @ d_e
-            worst_obj = float((1.0 - alpha_eb) * l_d.max() + alpha_eb * d_e.mean())
-            if worst_obj < best_worst:
-                best_worst = worst_obj
-                best_n16 = rungs_c[idx].copy()
-            pi = pi * np.exp(eta * (l_d / max(float(l_d.mean()), 1e-30) - 1.0))
-            pi /= pi.sum()
-        out_n16[lidx] = best_n16
-        out_obj[lidx] = best_worst
-    return out_n16, out_obj
+    return solve_minimax_b1plus_batch_numpy(
+        mass_c,
+        rungs_c.tolist(),
+        tgt_c.tolist(),
+        alpha_eb=alpha_eb,
+        beta_max=beta_max,
+        eta=eta,
+        n_iters=n_iters,
+        n_buckets=n_buckets,
+    )
 
 
 def parse_stage5_turbo_output(stdout: str) -> Dict[str, Any]:

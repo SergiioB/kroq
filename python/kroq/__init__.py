@@ -112,6 +112,7 @@ from .native import (
     parse_stage5_turbo_output,
     run_stage5_turbo_verify,
     solve_minimax_b1plus_batch,
+    solve_minimax_b1plus_batch_numpy,
 )
 from .planner import (
     LMHEAD_MODES,
@@ -265,6 +266,7 @@ __all__ = [
     "batch_cholesky_ldl16",
     "batch_cholesky_ldl16_numpy",
     "solve_minimax_b1plus_batch",
+    "solve_minimax_b1plus_batch_numpy",
     "parse_stage5_turbo_output",
     "run_stage5_turbo_verify",
     "ocl_v4_pack_unpack_roundtrip_cpu",

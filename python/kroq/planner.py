@@ -468,13 +468,18 @@ def compute_fixed_spine_bytes(
                 if ".self_attn." in stem:
                     bf16_attn_stems.append(stem)
                     attn_bf16_bytes += no * ki * 2
-                else:
+                elif ".linear_attn." in stem:
                     if ki % 128 != 0 or no % 16 != 0:
                         raise ValueError(
                             f"hybrid_fullattn_bf16 INT8-g128 linear_attn requires k_in%128==0 for {stem}: {(no, ki)}"
                         )
                     i8_g128_attn_stems.append(stem)
                     attn_i8_bytes += no * ki + no * (ki // 128) * 4
+                else:
+                    raise ValueError(
+                        f"hybrid_fullattn_bf16 requires dense attention stem to contain "
+                        f"'.self_attn.' or '.linear_attn.', got {stem!r}"
+                    )
             else:
                 raise ValueError(f"Unsupported attn_format: {attn_format!r}")
 

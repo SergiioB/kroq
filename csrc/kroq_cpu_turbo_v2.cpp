@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -259,37 +260,37 @@ extern "C" void solve_minimax_b1plus_batch_c(
     }
 }
 
-// Fast IEEE-754 FP16 -> FP32 LUT (65,536 entries, initialized once)
+// Fast IEEE-754 FP16 -> FP32 LUT (65,536 entries, thread-safe one-time init)
 static float g_f16_to_f32[65536];
-static bool g_f16_init = false;
+static std::once_flag g_f16_once;
 
 static void ensure_f16_lut() {
-    if (g_f16_init) return;
-    for (uint32_t h = 0; h < 65536; ++h) {
-        uint32_t sign = (h & 0x8000u) << 16;
-        uint32_t exp = (h >> 10) & 0x1Fu;
-        uint32_t mant = h & 0x3FFu;
-        uint32_t u;
-        if (exp == 0) {
-            if (mant == 0) {
-                u = sign;
-            } else {
-                exp = 1;
-                while ((mant & 0x400u) == 0) {
-                    mant <<= 1;
-                    exp--;
+    std::call_once(g_f16_once, []() {
+        for (uint32_t h = 0; h < 65536; ++h) {
+            uint32_t sign = (h & 0x8000u) << 16;
+            uint32_t exp = (h >> 10) & 0x1Fu;
+            uint32_t mant = h & 0x3FFu;
+            uint32_t u;
+            if (exp == 0) {
+                if (mant == 0) {
+                    u = sign;
+                } else {
+                    exp = 1;
+                    while ((mant & 0x400u) == 0) {
+                        mant <<= 1;
+                        exp--;
+                    }
+                    mant &= 0x3FFu;
+                    u = sign | ((exp + 112u) << 23) | (mant << 13);
                 }
-                mant &= 0x3FFu;
+            } else if (exp == 31) {
+                u = sign | 0x7F800000u | (mant << 13);
+            } else {
                 u = sign | ((exp + 112u) << 23) | (mant << 13);
             }
-        } else if (exp == 31) {
-            u = sign | 0x7F800000u | (mant << 13);
-        } else {
-            u = sign | ((exp + 112u) << 23) | (mant << 13);
+            std::memcpy(&g_f16_to_f32[h], &u, 4);
         }
-        std::memcpy(&g_f16_to_f32[h], &u, 4);
-    }
-    g_f16_init = true;
+    });
 }
 
 // Fused multi-expert H_down FP16 upper-tri unpack + Continuous EB + Calibrated OAS + cond_diag guard.

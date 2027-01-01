@@ -150,11 +150,15 @@ def compute_qep_w_eff_from_cov(
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """Closed-form QEP weight target W_target = W + gamma * W (C_ref_q - H_q)(H_q + lam I)^(-1)."""
     wf = np.asarray(w, dtype=np.float32)
-    if float(gamma) <= 0.0:
+    if not np.all(np.isfinite(wf)):
+        raise ValueError("compute_qep_w_eff_from_cov: non-finite weight matrix W")
+    if not math.isfinite(float(gamma)) or float(gamma) <= 0.0:
         return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
     hq = np.asarray(h_q, dtype=np.float64)
-    hq = 0.5 * (hq + hq.T)
     ctq = np.asarray(c_ref_q, dtype=np.float64)
+    if not (np.all(np.isfinite(hq)) and np.all(np.isfinite(ctq))):
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
+    hq = 0.5 * (hq + hq.T)
     diag_mean = float(np.mean(np.diag(hq)))
     if diag_mean <= 0.0 or not math.isfinite(diag_mean):
         return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
@@ -167,6 +171,8 @@ def compute_qep_w_eff_from_cov(
     except np.linalg.LinAlgError:
         return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
     dw = (float(gamma) * (wf.astype(np.float64) @ proj)).astype(np.float32)
+    if not np.all(np.isfinite(dw)):
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
     w_norm = float(np.linalg.norm(wf))
     dw_norm = float(np.linalg.norm(dw))
     rel_shift = dw_norm / max(w_norm, 1e-12)
@@ -177,7 +183,10 @@ def compute_qep_w_eff_from_cov(
         dw = dw * np.float32(float(max_rel_shift) / rel_shift)
         rel_shift = float(max_rel_shift)
         clamped = 1.0
-    return (wf + dw).astype(np.float32), {"applied": 1.0, "rel_shift": float(rel_shift), "clamped": clamped}
+    out = (wf + dw).astype(np.float32)
+    if not np.all(np.isfinite(out)):
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
+    return out, {"applied": 1.0, "rel_shift": float(rel_shift), "clamped": clamped}
 
 
 def compute_qep_w_eff_from_acts(
@@ -190,34 +199,52 @@ def compute_qep_w_eff_from_acts(
     max_rel_shift: float = 0.25,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """Exact QEP weight target from paired activations (uses Woodbury dual when M < K)."""
+    wf = np.asarray(w, dtype=np.float32)
+    if not np.all(np.isfinite(wf)):
+        raise ValueError("compute_qep_w_eff_from_acts: non-finite weight matrix W")
     xq = np.asarray(x_q, dtype=np.float64)
     xt = np.asarray(x_ref, dtype=np.float64)
     m_rows, k_dim = int(xq.shape[0]), int(xq.shape[1])
-    if m_rows == 0 or float(gamma) <= 0.0:
-        return np.asarray(w, dtype=np.float32).copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
+    if m_rows == 0 or not math.isfinite(float(gamma)) or float(gamma) <= 0.0:
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
+    if not (np.all(np.isfinite(xq)) and np.all(np.isfinite(xt))):
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
     if m_rows >= k_dim:
         h_q = (xq.T @ xq) / float(m_rows)
         c_tq = (xt.T @ xq) / float(m_rows)
         return compute_qep_w_eff_from_cov(
-            w, h_q, c_tq, gamma=gamma, ridge_rel=ridge_rel, max_rel_shift=max_rel_shift
+            wf, h_q, c_tq, gamma=gamma, ridge_rel=ridge_rel, max_rel_shift=max_rel_shift
         )
-    wf = np.asarray(w, dtype=np.float32)
     diag_mean = float(np.sum(xq * xq)) / float(m_rows * k_dim)
+    if diag_mean <= 0.0 or not math.isfinite(diag_mean):
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
     lam = max(float(ridge_rel) * diag_mean, 1e-12)
     dx = xt - xq
     gram = (xq @ xq.T) / float(m_rows)
     gram[np.arange(m_rows), np.arange(m_rows)] += lam
-    z = np.linalg.solve(gram, xq)
+    if not np.all(np.isfinite(gram)):
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
+    try:
+        z = np.linalg.solve(gram, xq)
+    except np.linalg.LinAlgError:
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
     dw = ((float(gamma) / float(m_rows)) * ((wf.astype(np.float64) @ dx.T) @ z)).astype(np.float32)
+    if not np.all(np.isfinite(dw)):
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
     w_norm = float(np.linalg.norm(wf))
     dw_norm = float(np.linalg.norm(dw))
     rel_shift = dw_norm / max(w_norm, 1e-12)
+    if not math.isfinite(rel_shift):
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
     clamped = 0.0
     if rel_shift > float(max_rel_shift):
         dw = dw * np.float32(float(max_rel_shift) / rel_shift)
         rel_shift = float(max_rel_shift)
         clamped = 1.0
-    return (wf + dw).astype(np.float32), {"applied": 1.0, "rel_shift": float(rel_shift), "clamped": clamped}
+    out = (wf + dw).astype(np.float32)
+    if not np.all(np.isfinite(out)):
+        return wf.copy(), {"applied": 0.0, "rel_shift": 0.0, "clamped": 0.0}
+    return out, {"applied": 1.0, "rel_shift": float(rel_shift), "clamped": clamped}
 
 
 def build_zipf_mckp_row_n16s(

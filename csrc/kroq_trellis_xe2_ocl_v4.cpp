@@ -79,8 +79,6 @@ static BinRef bin_ref(int ki, int cb_kind) {
 
 struct LutCache {
     int kind = -1;  // -1 none, 0 inline 0x3600, 1 inline cubic02, 2 custom float LUT
-    const float* last_cubic_ptr = nullptr;
-    uint64_t last_cubic_sig = 0;
     std::vector<float> last_custom;
     cl_mem b_lut = nullptr;
     size_t cap_lut = 0;
@@ -394,25 +392,15 @@ static cl_kernel get_kernel(DevState& ds, int ki, int cb_kind, int spec_kind, in
 }
 
 static const std::vector<float>& get_cubic02_lut() {
-    static std::vector<float> cached;
-    if (cached.empty()) {
-        cached.resize(65536);
+    static const std::vector<float> cached = []() {
+        std::vector<float> v(65536);
         for (uint32_t s = 0; s < 65536u; ++s) {
             const uint16_t h = kroq_eval_cubic02_f16bits(s, 16);
-            cached[static_cast<size_t>(s)] = kroq_fp16_to_f32(h);
+            v[static_cast<size_t>(s)] = kroq_fp16_to_f32(h);
         }
-    }
+        return v;
+    }();
     return cached;
-}
-
-static uint64_t quick_lut_sig(const float* p) {
-    uint64_t h = 0x9e3779b97f4a7c15ULL;
-    const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
-    static const int idxs[8] = {0, 1, 7, 255, 1024, 16384, 32768, 65535};
-    for (int i : idxs) {
-        h ^= static_cast<uint64_t>(u[i]) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-    }
-    return h;
 }
 
 static constexpr float kFp16P1MaxAbs = 180.0f;
@@ -433,16 +421,9 @@ static bool prepare_sorted_lut(DevState& ds, const float* lut, int* cb_kind_out,
     int want_kind = 0;
     if (lut != nullptr) {
         if (allow_fp16_p1) {
-            const uint64_t sig = quick_lut_sig(lut);
-            if (ds.lut.kind == 1 && ds.lut.last_cubic_ptr == lut && ds.lut.last_cubic_sig == sig) {
-                *cb_kind_out = 1;
-                return true;
-            }
             const std::vector<float>& cubic = get_cubic02_lut();
             if (memcmp(lut, cubic.data(), 65536 * sizeof(float)) == 0) {
                 want_kind = 1;
-                ds.lut.last_cubic_ptr = lut;
-                ds.lut.last_cubic_sig = sig;
             } else {
                 want_kind = 2;
             }

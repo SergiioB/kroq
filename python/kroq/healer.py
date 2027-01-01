@@ -155,10 +155,20 @@ def separated_rms_dual_scale_step(
                 cnt += int(np.sum(nz))
         return math.sqrt(sq_sum / max(1, cnt)) if cnt > 0 else 1.0
 
-    def _apply_rel_step(vec_cur: np.ndarray, vec_init: np.ndarray, g_norm: np.ndarray, lr: float) -> Tuple[np.ndarray, int]:
+    def _apply_rel_step(
+        vec_cur: np.ndarray,
+        vec_init: np.ndarray,
+        g_norm: np.ndarray,
+        lr: float,
+        *,
+        require_positive: bool = True,
+        name: str = "",
+    ) -> Tuple[np.ndarray, int]:
         cur_f16 = np.asarray(vec_cur, dtype=np.float16)
         vf = cur_f16.astype(np.float32)
         vi = np.asarray(vec_init, dtype=np.float16).astype(np.float32)
+        if not (np.all(np.isfinite(vf)) and np.all(np.isfinite(vi))):
+            raise ValueError(f"separated_rms_dual_scale_step: non-finite FP16 scale input for {name!r}")
         n_g = g_norm.size
         out_v = vf.copy()
         cur_s = vf[:n_g]
@@ -167,7 +177,21 @@ def separated_rms_dual_scale_step(
         step = np.clip(-np.float32(lr) * g_norm - np.float32(anchor_wd * lr) * rel_cur, -max_clamp * 0.5, max_clamp * 0.5)
         new_rel = np.clip(rel_cur + step, -max_clamp, max_clamp)
         out_v[:n_g] = ini_s * (np.float32(1.0) + new_rel)
+        if not np.all(np.isfinite(out_v)) or np.any(np.abs(out_v) > np.float32(65504.0)):
+            raise ValueError(
+                f"separated_rms_dual_scale_step: FP16 overflow or non-finite scale for {name!r} "
+                f"(max_abs={float(np.max(np.abs(out_v))):.6g})"
+            )
         out_16 = out_v.astype(np.float16)
+        out_f32 = out_16.astype(np.float32)
+        if not np.all(np.isfinite(out_16)):
+            raise ValueError(f"separated_rms_dual_scale_step: non-finite FP16 scale produced for {name!r}")
+        if require_positive:
+            if np.any(out_f32 <= 0.0):
+                raise ValueError(f"separated_rms_dual_scale_step: non-positive FP16 svh scale produced for {name!r}")
+        else:
+            if np.any(out_f32 == 0.0):
+                raise ValueError(f"separated_rms_dual_scale_step: zero FP16 suh scale produced for {name!r}")
         n_chg = int(np.count_nonzero(out_16.view(np.uint16) != cur_f16.view(np.uint16)))
         return out_16, n_chg
 
@@ -187,7 +211,7 @@ def separated_rms_dual_scale_step(
         is_rt = ".mlp.experts." in k
         g_norm = np.asarray(grads_svh[k], dtype=np.float32) / np.float32(rms_routed_v if is_rt else rms_dense_v)
         lr = float(lr_routed if (split_dense_routed and is_rt) else lr_dense)
-        sv_new, n_chg = _apply_rel_step(sv0, init_svh[k], g_norm, lr)
+        sv_new, n_chg = _apply_rel_step(sv0, init_svh[k], g_norm, lr, require_positive=True, name=f"{k}.svh")
         cand_svh[k] = sv_new
         if is_rt:
             chg_routed_v += n_chg
@@ -228,7 +252,7 @@ def separated_rms_dual_scale_step(
             is_rt = ".mlp.experts." in k
             g_norm = eff_g_suh[k] / np.float32(rms_routed_u if is_rt else rms_dense_u)
             lr = float(lr_routed if (split_dense_routed and is_rt) else lr_dense) * float(lr_suh_mult)
-            su_new, n_chg = _apply_rel_step(su_arr, init_suh[k], g_norm, lr)
+            su_new, n_chg = _apply_rel_step(su_arr, init_suh[k], g_norm, lr, require_positive=False, name=f"{k}.suh")
             cand_suh[k] = su_new
             chg_suh += n_chg
             tot_suh += su_new.size
@@ -259,18 +283,45 @@ def check_fkl_wt2_guard(
     post_kl = float(wt2_post["forward_kl_mnat"])
     pre_eos = float(wt2_pre["eos_worst_combined"])
     post_eos = float(wt2_post["eos_worst_combined"])
+    eos_lim = float(eos_limit)
+    wt2_eos_lim = float(wt2_eos_limit)
+    for name, val in (
+        ("wt2_pre.forward_kl_mnat", pre_kl),
+        ("wt2_post.forward_kl_mnat", post_kl),
+        ("wt2_pre.eos_worst_combined", pre_eos),
+        ("wt2_post.eos_worst_combined", post_eos),
+        ("eos_limit", eos_lim),
+        ("wt2_eos_limit", wt2_eos_lim),
+    ):
+        if not math.isfinite(val):
+            return False, f"non-finite metric {name}={val}"
     eff_max_regress = max(1.5, 0.025 * pre_kl) if max_wt2_kl_regress is None else float(max_wt2_kl_regress)
+    if not math.isfinite(eff_max_regress):
+        return False, f"non-finite metric max_wt2_kl_regress={eff_max_regress}"
 
-    if post_eos > float(wt2_eos_limit) and post_eos > pre_eos + 0.005:
-        return False, f"wt2_eos={post_eos:.4f} > limit {wt2_eos_limit:.3f} (pre={pre_eos:.4f})"
+    if post_eos > wt2_eos_lim and post_eos > pre_eos + 0.005:
+        return False, f"wt2_eos={post_eos:.4f} > limit {wt2_eos_lim:.3f} (pre={pre_eos:.4f})"
     if post_kl > pre_kl + eff_max_regress:
         return False, f"wt2_kl regressed {pre_kl:.4f} -> {post_kl:.4f} (> +{eff_max_regress:.2f} mnat)"
+
+    if val_pre is not None:
+        for k_chk in ("eos_worst_combined", "forward_kl_mnat"):
+            if k_chk in val_pre and not math.isfinite(float(val_pre[k_chk])):
+                return False, f"non-finite metric val_pre.{k_chk}={val_pre[k_chk]}"
+    if val_post is not None:
+        for k_chk in ("eos_worst_combined", "forward_kl_mnat"):
+            if k_chk in val_post and not math.isfinite(float(val_post[k_chk])):
+                return False, f"non-finite metric val_post.{k_chk}={val_post[k_chk]}"
 
     if val_pre is not None and val_post is not None:
         val_pre_eos = float(val_pre.get("eos_worst_combined", 0.0))
         val_post_eos = float(val_post.get("eos_worst_combined", 0.0))
-        if val_post_eos > float(eos_limit) and val_post_eos > val_pre_eos + 0.005:
-            return False, f"val_eos={val_post_eos:.4f} > limit {eos_limit:.3f} (pre={val_pre_eos:.4f})"
+        if not math.isfinite(val_pre_eos):
+            return False, f"non-finite metric val_pre.eos_worst_combined={val_pre_eos}"
+        if not math.isfinite(val_post_eos):
+            return False, f"non-finite metric val_post.eos_worst_combined={val_post_eos}"
+        if val_post_eos > eos_lim and val_post_eos > val_pre_eos + 0.005:
+            return False, f"val_eos={val_post_eos:.4f} > limit {eos_lim:.3f} (pre={val_pre_eos:.4f})"
     return True, "OK"
 
 

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -245,7 +247,7 @@ struct MappedShard {
     uint64_t data_start = 0;
 };
 
-static std::string sha256_fd(int fd, size_t len) {
+static bool sha256_fd(int fd, size_t len, std::string& hex_out) {
 #if defined(POSIX_FADV_SEQUENTIAL)
     posix_fadvise(fd, 0, static_cast<off_t>(len), POSIX_FADV_SEQUENTIAL | POSIX_FADV_WILLNEED);
 #endif
@@ -256,11 +258,16 @@ static std::string sha256_fd(int fd, size_t len) {
     while (off < len) {
         size_t want = std::min(CHUNK, len - off);
         ssize_t got = pread(fd, buf.data(), want, static_cast<off_t>(off));
-        if (got <= 0) break;
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (got == 0) return false;
         hasher.update(buf.data(), static_cast<size_t>(got));
         off += static_cast<size_t>(got);
     }
-    return hasher.hex_digest();
+    hex_out = hasher.hex_digest();
+    return true;
 }
 
 static bool parse_safetensors_header(
@@ -271,8 +278,8 @@ static bool parse_safetensors_header(
     if (file_size < 8) return false;
     uint64_t hlen = 0;
     std::memcpy(&hlen, base, 8);
-    if (8 + hlen > file_size) return false;
-    data_start_out = 8 + hlen;
+    if (hlen > static_cast<uint64_t>(file_size - 8u)) return false;
+    data_start_out = 8ULL + hlen;
     const char* p = reinterpret_cast<const char*>(base + 8);
     const char* end = p + hlen;
 
@@ -327,14 +334,18 @@ static bool parse_safetensors_header(
             while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') ++p;
         }
     };
-    auto parse_u64 = [&]() -> uint64_t {
+    auto parse_u64 = [&](uint64_t& out_v) -> bool {
         skip_ws();
+        if (p >= end || *p < '0' || *p > '9') return false;
         uint64_t v = 0;
         while (p < end && *p >= '0' && *p <= '9') {
-            v = v * 10 + static_cast<uint64_t>(*p - '0');
+            uint64_t d = static_cast<uint64_t>(*p - '0');
+            if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) return false;
+            v = v * 10ULL + d;
             ++p;
         }
-        return v;
+        out_v = v;
+        return true;
     };
 
     skip_ws();
@@ -354,6 +365,7 @@ static bool parse_safetensors_header(
             if (p < end && *p == '{') {
                 ++p;
                 uint64_t o0 = 0, o1 = 0;
+                bool have_offsets = false;
                 dtype.clear();
                 while (p < end) {
                     skip_ws();
@@ -365,20 +377,24 @@ static bool parse_safetensors_header(
                         parse_str(dtype);
                     } else if (fkey == "data_offsets") {
                         skip_ws();
-                        if (p < end && *p == '[') ++p;
-                        o0 = parse_u64();
+                        if (p >= end || *p != '[') return false;
+                        ++p;
+                        if (!parse_u64(o0)) return false;
                         skip_ws();
-                        if (p < end && *p == ',') ++p;
-                        o1 = parse_u64();
+                        if (p >= end || *p != ',') return false;
+                        ++p;
+                        if (!parse_u64(o1)) return false;
                         skip_ws();
-                        if (p < end && *p == ']') ++p;
+                        if (p >= end || *p != ']') return false;
+                        ++p;
+                        have_offsets = true;
                     } else {
                         skip_value(skip_value);
                     }
                     skip_ws();
                     if (p < end && *p == ',') ++p;
                 }
-                if (o1 < o0 || data_start_out + o1 > file_size) return false;
+                if (!have_offsets || o1 < o0 || o1 > static_cast<uint64_t>(file_size) - data_start_out) return false;
                 out_map.emplace(std::move(key), TensorMeta{shard_idx, data_start_out + o0, o1 - o0, dtype});
             } else {
                 skip_value(skip_value);
@@ -531,11 +547,19 @@ static int run_verify(const std::string& ckpt_target, const std::string& src_tar
 
     t0 = now_s();
     std::vector<std::string> shard_shas(out_shards.size());
+    std::atomic<int> sha_err{0};
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 1)
 #endif
     for (size_t i = 0; i < out_shards.size(); ++i) {
-        shard_shas[i] = sha256_fd(out_shards[i].fd, out_shards[i].file_size);
+        if (!sha256_fd(out_shards[i].fd, out_shards[i].file_size, shard_shas[i])) {
+            sha_err.fetch_add(1);
+        }
+    }
+    if (sha_err.load() != 0) {
+        std::fprintf(stderr, "stage5_turbo: failed hashing output safetensors shards\n");
+        unmap_shards(out_shards);
+        return 2;
     }
     double t_sha = now_s() - t0;
 
@@ -654,30 +678,197 @@ static int run_verify(const std::string& ckpt_target, const std::string& src_tar
     for (const std::string& zpref : krz_prefixes) {
         auto it_zh = out_map.find(zpref + ".header");
         auto it_tn = out_map.find(zpref + ".tier_bpw_n16");
-        if (it_zh == out_map.end() || it_tn == out_map.end()) {
+        auto it_to = out_map.find(zpref + ".tier_offsets");
+        auto it_rt = out_map.find(zpref + ".row_tier");
+        auto it_bp = out_map.find(zpref + ".row_tier_block_prefix");
+        auto it_rs = out_map.find(zpref + ".row_scale");
+        auto it_su = out_map.find(zpref + ".suh");
+        if (it_zh == out_map.end() || it_tn == out_map.end() || it_to == out_map.end() ||
+            it_rt == out_map.end() || it_bp == out_map.end() || it_rs == out_map.end() ||
+            it_su == out_map.end()) {
+            std::fprintf(stderr, "stage5_turbo: KRZ1 %s missing required companion tensor\n", zpref.c_str());
             bad_layers.fetch_add(1);
             continue;
         }
         uint32_t zhdr[12];
         std::memcpy(zhdr, out_shards[it_zh->second.shard_idx].base + it_zh->second.data_off, 48);
-        uint32_t num_tiers = zhdr[5];
-        if (num_tiers == 0 || num_tiers > 64 || it_tn->second.data_len != static_cast<uint64_t>(num_tiers) * 2ULL) {
+        const uint32_t zmagic = zhdr[0];
+        const uint32_t zwire_ver = zhdr[1];
+        const uint32_t vocab_rows = zhdr[2];
+        const uint32_t k_in = zhdr[3];
+        const uint32_t k_pad = zhdr[4];
+        const uint32_t num_tiers = zhdr[5];
+        const uint32_t state_bits = zhdr[6];
+        const uint32_t z_flags = zhdr[7];
+        const uint32_t tile_len = zhdr[8];
+        const uint64_t hdr_total_payload_bytes =
+            static_cast<uint64_t>(zhdr[9]) | (static_cast<uint64_t>(zhdr[11]) << 32);
+        const uint32_t hdr_total_tiles = zhdr[10];
+        const bool nibble4 = (z_flags & (1u << 3)) != 0u;
+        const bool bit1_suh = (z_flags & 1u) != 0u;
+        const bool has_row_offset = (z_flags & (1u << 4)) != 0u;
+
+        if (zmagic != HEADER_MAGIC_KRZ1 || zwire_ver != 1u ||
+            vocab_rows == 0u || k_in == 0u || k_pad < k_in || (k_pad % 256u) != 0u ||
+            num_tiers == 0u || num_tiers > 64u || (nibble4 && num_tiers > 16u) ||
+            state_bits != 16u || tile_len != 256u) {
+            std::fprintf(stderr, "stage5_turbo: KRZ1 %s invalid header fields\n", zpref.c_str());
             bad_layers.fetch_add(1);
             continue;
         }
-        std::vector<uint16_t> tier_n16(num_tiers);
-        std::memcpy(tier_n16.data(), out_shards[it_tn->second.shard_idx].base + it_tn->second.data_off,
-                    static_cast<size_t>(num_tiers) * 2);
-        for (uint32_t tid = 0; tid < num_tiers; ++tid) {
-            auto it_tp = out_map.find(zpref + ".tier_" + std::to_string(tid) + ".payload");
-            if (it_tp == out_map.end()) continue;
-            const auto& mtp = it_tp->second;
-            int n16 = static_cast<int>(tier_n16[tid]);
-            if (n16 < 12 || n16 > 96 || (mtp.data_len % (static_cast<uint64_t>(n16) * 2ULL)) != 0ULL) {
+        const uint64_t tiles_per_row = static_cast<uint64_t>(k_pad) / 256ULL;
+        const uint64_t expect_total_tiles = static_cast<uint64_t>(vocab_rows) * tiles_per_row;
+        if (static_cast<uint64_t>(hdr_total_tiles) != expect_total_tiles) {
+            std::fprintf(stderr, "stage5_turbo: KRZ1 %s header total_tiles=%u != expected=%llu\n",
+                         zpref.c_str(), hdr_total_tiles, static_cast<unsigned long long>(expect_total_tiles));
+            bad_layers.fetch_add(1);
+            continue;
+        }
+        const uint64_t n_blocks = (static_cast<uint64_t>(vocab_rows) + 63ULL) / 64ULL;
+        const uint64_t expect_rt_bytes = nibble4
+            ? ((static_cast<uint64_t>(vocab_rows) + 1ULL) / 2ULL)
+            : static_cast<uint64_t>(vocab_rows);
+        const uint64_t expect_bp_bytes = n_blocks * static_cast<uint64_t>(num_tiers) * 4ULL;
+        const uint64_t expect_rs_bytes = static_cast<uint64_t>(vocab_rows) * 2ULL;
+        const uint64_t expect_suh_bytes = bit1_suh
+            ? (static_cast<uint64_t>(k_pad) / 8ULL)
+            : (static_cast<uint64_t>(k_pad) * 2ULL);
+        if (it_tn->second.data_len != static_cast<uint64_t>(num_tiers) * 2ULL ||
+            it_to->second.data_len != static_cast<uint64_t>(num_tiers + 1u) * 4ULL ||
+            it_rt->second.data_len != expect_rt_bytes ||
+            it_bp->second.data_len != expect_bp_bytes ||
+            it_rs->second.data_len != expect_rs_bytes ||
+            it_su->second.data_len != expect_suh_bytes) {
+            std::fprintf(stderr, "stage5_turbo: KRZ1 %s companion tensor size mismatch\n", zpref.c_str());
+            bad_layers.fetch_add(1);
+            continue;
+        }
+        std::vector<uint32_t> tier_offsets(num_tiers + 1u);
+        std::memcpy(tier_offsets.data(), out_shards[it_to->second.shard_idx].base + it_to->second.data_off,
+                    static_cast<size_t>(num_tiers + 1u) * 4u);
+        bool to_ok = (tier_offsets[0] == 0u && tier_offsets[num_tiers] == vocab_rows);
+        for (uint32_t tid = 0; tid < num_tiers && to_ok; ++tid) {
+            if (tier_offsets[tid + 1u] < tier_offsets[tid]) to_ok = false;
+        }
+        if (!to_ok) {
+            std::fprintf(stderr, "stage5_turbo: KRZ1 %s invalid tier_offsets\n", zpref.c_str());
+            bad_layers.fetch_add(1);
+            continue;
+        }
+        const uint8_t* rt_p = out_shards[it_rt->second.shard_idx].base + it_rt->second.data_off;
+        const uint32_t* bp_p = reinterpret_cast<const uint32_t*>(
+            out_shards[it_bp->second.shard_idx].base + it_bp->second.data_off);
+        std::vector<uint32_t> running_tier_cnt(num_tiers, 0u);
+        bool rt_bp_ok = true;
+        for (uint64_t blk = 0; blk < n_blocks && rt_bp_ok; ++blk) {
+            for (uint32_t tid = 0; tid < num_tiers; ++tid) {
+                uint32_t got_bp = bp_p[blk * num_tiers + tid];
+                if (got_bp > vocab_rows || got_bp != running_tier_cnt[tid]) {
+                    rt_bp_ok = false;
+                    break;
+                }
+            }
+            uint64_t r0 = blk * 64ULL;
+            uint64_t r1 = std::min<uint64_t>(vocab_rows, r0 + 64ULL);
+            for (uint64_t r = r0; r < r1; ++r) {
+                uint32_t tid = nibble4
+                    ? ((r & 1ULL) ? static_cast<uint32_t>((rt_p[r >> 1] >> 4) & 0x0Fu)
+                                  : static_cast<uint32_t>(rt_p[r >> 1] & 0x0Fu))
+                    : static_cast<uint32_t>(rt_p[r]);
+                if (tid >= num_tiers) {
+                    rt_bp_ok = false;
+                    break;
+                }
+                running_tier_cnt[tid]++;
+            }
+        }
+        for (uint32_t tid = 0; tid < num_tiers && rt_bp_ok; ++tid) {
+            uint32_t span = tier_offsets[tid + 1u] - tier_offsets[tid];
+            if (running_tier_cnt[tid] != span) rt_bp_ok = false;
+        }
+        if (!rt_bp_ok) {
+            std::fprintf(stderr, "stage5_turbo: KRZ1 %s row_tier/block_prefix/tier_offsets mismatch\n", zpref.c_str());
+            bad_layers.fetch_add(1);
+            continue;
+        }
+        const uint16_t* rs_p = reinterpret_cast<const uint16_t*>(
+            out_shards[it_rs->second.shard_idx].base + it_rs->second.data_off);
+        bool rs_nonpos = false;
+        for (uint32_t r = 0; r < vocab_rows; ++r) {
+            uint16_t h = rs_p[r];
+            if ((h & 0x7C00u) == 0x7C00u) {
+                krz_nf++;
+            } else if ((h & 0x7FFFu) == 0u || (h & 0x8000u) != 0u) {
+                rs_nonpos = true;
+            }
+        }
+        if (rs_nonpos) {
+            std::fprintf(stderr, "stage5_turbo: KRZ1 %s non-positive row_scale\n", zpref.c_str());
+            bad_layers.fetch_add(1);
+            continue;
+        }
+        if (!bit1_suh) {
+            const uint16_t* su_p = reinterpret_cast<const uint16_t*>(
+                out_shards[it_su->second.shard_idx].base + it_su->second.data_off);
+            for (uint32_t c = 0; c < k_pad; ++c) {
+                if ((su_p[c] & 0x7C00u) == 0x7C00u) krz_nf++;
+            }
+        }
+        if (has_row_offset) {
+            auto it_ro = out_map.find(zpref + ".row_offset");
+            if (it_ro == out_map.end() || it_ro->second.data_len != static_cast<uint64_t>(vocab_rows) * 2ULL) {
+                std::fprintf(stderr, "stage5_turbo: KRZ1 %s missing or invalid row_offset\n", zpref.c_str());
                 bad_layers.fetch_add(1);
                 continue;
             }
-            int n_t = static_cast<int>(mtp.data_len / (static_cast<size_t>(n16) * 2u));
+            const uint16_t* ro_p = reinterpret_cast<const uint16_t*>(
+                out_shards[it_ro->second.shard_idx].base + it_ro->second.data_off);
+            for (uint32_t r = 0; r < vocab_rows; ++r) {
+                if ((ro_p[r] & 0x7C00u) == 0x7C00u) krz_nf++;
+            }
+        }
+
+        std::vector<uint16_t> tier_n16(num_tiers);
+        std::memcpy(tier_n16.data(), out_shards[it_tn->second.shard_idx].base + it_tn->second.data_off,
+                    static_cast<size_t>(num_tiers) * 2u);
+        uint64_t actual_z_tiles = 0;
+        uint64_t actual_payload_bytes = 0;
+        bool tier_err = false;
+        for (uint32_t tid = 0; tid < num_tiers; ++tid) {
+            const uint32_t tier_rows = tier_offsets[tid + 1u] - tier_offsets[tid];
+            const int n16 = static_cast<int>(tier_n16[tid]);
+            if (n16 < 12 || n16 > 96) {
+                tier_err = true;
+                continue;
+            }
+            auto it_tp = out_map.find(zpref + ".tier_" + std::to_string(tid) + ".payload");
+            if (it_tp == out_map.end()) {
+                it_tp = out_map.find(zpref + ".tier_" + std::to_string(tid) + ".stream");
+            }
+            if (tier_rows == 0u) {
+                if (it_tp != out_map.end() && it_tp->second.data_len != 0ULL) {
+                    tier_err = true;
+                }
+                continue;
+            }
+            if (it_tp == out_map.end()) {
+                std::fprintf(stderr, "stage5_turbo: KRZ1 %s missing non-empty tier_%u.payload (%u rows)\n",
+                             zpref.c_str(), tid, tier_rows);
+                tier_err = true;
+                continue;
+            }
+            const auto& mtp = it_tp->second;
+            const uint64_t expect_tier_tiles = static_cast<uint64_t>(tier_rows) * tiles_per_row;
+            const uint64_t expect_tier_bytes = expect_tier_tiles * static_cast<uint64_t>(n16) * 2ULL;
+            if (mtp.data_len != expect_tier_bytes) {
+                std::fprintf(stderr, "stage5_turbo: KRZ1 %s tier_%u payload bytes %llu != expected %llu\n",
+                             zpref.c_str(), tid,
+                             static_cast<unsigned long long>(mtp.data_len),
+                             static_cast<unsigned long long>(expect_tier_bytes));
+                tier_err = true;
+                continue;
+            }
+            const int n_t = static_cast<int>(expect_tier_tiles);
             const uint16_t* base_p = reinterpret_cast<const uint16_t*>(out_shards[mtp.shard_idx].base + mtp.data_off);
             const int chunk = 4096;
             if (do_full_unpack) {
@@ -691,7 +882,12 @@ static int run_verify(const std::string& ckpt_target, const std::string& src_tar
                     krz_nf += nf_l;
                 }
             }
-            krz_tiles += static_cast<uint64_t>(n_t);
+            actual_z_tiles += expect_tier_tiles;
+            actual_payload_bytes += mtp.data_len;
+            krz_tiles += expect_tier_tiles;
+        }
+        if (tier_err || actual_z_tiles != expect_total_tiles || actual_payload_bytes != hdr_total_payload_bytes) {
+            bad_layers.fetch_add(1);
         }
     }
     double t_krz = now_s() - t0;
@@ -701,8 +897,14 @@ static int run_verify(const std::string& ckpt_target, const std::string& src_tar
     std::vector<MappedShard> src_shards;
     if (!src_target.empty() && src_target != "-") {
         auto src_files = list_safetensors_paths(src_target);
+        if (src_files.empty()) {
+            std::fprintf(stderr, "stage5_turbo: no source .safetensors files found at %s\n", src_target.c_str());
+            unmap_shards(out_shards);
+            return 2;
+        }
         src_shards.resize(src_files.size());
         std::vector<std::unordered_map<std::string, TensorMeta>> src_local_maps(src_files.size());
+        std::atomic<int> src_io_err{0};
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 1)
 #endif
@@ -711,13 +913,23 @@ static int run_verify(const std::string& ckpt_target, const std::string& src_tar
             sh.name = src_files[i].first;
             sh.path = src_files[i].second;
             sh.fd = open(sh.path.c_str(), O_RDONLY);
-            if (sh.fd < 0) continue;
+            if (sh.fd < 0) { src_io_err.fetch_add(1); continue; }
             struct stat st{};
-            if (fstat(sh.fd, &st) != 0 || st.st_size < 8) continue;
+            if (fstat(sh.fd, &st) != 0 || st.st_size < 8) { src_io_err.fetch_add(1); continue; }
             sh.file_size = static_cast<size_t>(st.st_size);
             sh.base = static_cast<uint8_t*>(mmap(nullptr, sh.file_size, PROT_READ, MAP_PRIVATE, sh.fd, 0));
-            if (sh.base == MAP_FAILED) { sh.base = nullptr; continue; }
-            parse_safetensors_header(sh.base, sh.file_size, static_cast<int>(i), sh.data_start, src_local_maps[i]);
+            if (sh.base == MAP_FAILED) { sh.base = nullptr; src_io_err.fetch_add(1); continue; }
+            if (!parse_safetensors_header(sh.base, sh.file_size, static_cast<int>(i), sh.data_start, src_local_maps[i])) {
+                src_io_err.fetch_add(1);
+                continue;
+            }
+        }
+        if (src_io_err.load() != 0) {
+            std::fprintf(stderr, "stage5_turbo: failed reading or parsing source safetensors shards at %s\n",
+                         src_target.c_str());
+            unmap_shards(out_shards);
+            unmap_shards(src_shards);
+            return 2;
         }
         std::unordered_map<std::string, TensorMeta> src_map;
         src_map.reserve(4096);
@@ -742,6 +954,12 @@ static int run_verify(const std::string& ckpt_target, const std::string& src_tar
                 pt_ok.fetch_add(1);
                 pt_bytes.fetch_add(mo.data_len);
             }
+        }
+        if (pt_ok.load() == 0 && pt_bad.load() == 0) {
+            std::fprintf(stderr,
+                         "stage5_turbo: passthrough verification requested for %s but 0 passthrough tensors matched\n",
+                         src_target.c_str());
+            pt_bad.fetch_add(1);
         }
     }
     double t_pt = now_s() - t0;
@@ -821,6 +1039,7 @@ static int run_stream_export(const std::string& src_target, const std::string& o
             size_t wr = 0;
             while (wr < n) {
                 ssize_t w = pwrite(fd, ptr + wr, n - wr, static_cast<off_t>(off + wr));
+                if (w < 0 && errno == EINTR) continue;
                 if (w <= 0) { wr_err.fetch_add(1); break; }
                 wr += static_cast<size_t>(w);
             }
