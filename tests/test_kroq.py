@@ -1135,3 +1135,72 @@ def test_issue13_dry_run_metadata_only_and_bf16_passthrough_exact(tmp_path: Path
         s1, e1 = out_meta["layers.0.norm.weight"]["data_offsets"]
         f.seek(out_off + s1)
         assert f.read(e1 - s1) == norm_bf16
+
+
+def test_progress_bar_stderr_only_and_silent_by_default(tmp_path: Path, capsys) -> None:
+    rng = np.random.default_rng(7)
+    raw_st = tmp_path / "raw_prog.safetensors"
+    save_file(
+        {
+            "model.embed_tokens.weight": rng.standard_normal((256, 128)).astype(np.float32) * 0.02,
+            "model.layers.0.mlp.down_proj.weight": rng.standard_normal((128, 128)).astype(np.float32) * 0.04,
+        },
+        str(raw_st),
+    )
+
+    man = quantize_safetensors_checkpoint(
+        raw_st, tmp_path / "out_prog", tier="3.0", zipf_mckp=True, progress=True
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""  # bar + phase lines go to stderr only
+    assert "100%" in captured.err
+    assert "elapsed" in captured.err and "eta" in captured.err
+    assert "allocating rates" in captured.err
+    assert "writing model.safetensors" in captured.err
+    assert "verifying 0-ULP" in captured.err
+    assert man["verify"]["roundtrip_0ulp"] is True
+
+    # Default (progress=False): completely silent, same result.
+    quantize_safetensors_checkpoint(raw_st, tmp_path / "out_quiet", tier="3.0", zipf_mckp=True)
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+    # CLI: --progress + --json keeps stdout pure JSON, bar stays on stderr.
+    out_cli = tmp_path / "out_cli_prog"
+    assert quant_main(
+        ["--synthetic-smoke", "--tier", "iso-zipf", "--progress", "--json", "--output", str(out_cli)]
+    ) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["verify"]["roundtrip_0ulp"] is True
+    assert "100%" in captured.err
+
+
+def test_progress_bar_eta_smoothing_fake_clock(capsys, monkeypatch) -> None:
+    import kroq.quant as quant_mod
+
+    clock = [0.0]
+    monkeypatch.setattr(quant_mod.time, "perf_counter", lambda: clock[0])
+    bar = quant_mod._ProgressBar(1000, width=10)
+    last = capsys.readouterr().err.split("\r")[-1]
+    assert "elapsed 0:00:00" in last and "eta --:--" in last
+
+    clock[0] = 10.0
+    bar.advance(100, "layer0")  # first advance: still warming up
+    last = capsys.readouterr().err.split("\r")[-1]
+    assert "elapsed 0:00:10" in last and "eta --:--" in last
+
+    clock[0] = 30.0
+    bar.advance(100, "layer1")  # 2 advances: window rate 200/30s -> eta 120s
+    last = capsys.readouterr().err.split("\r")[-1]
+    assert "elapsed 0:00:30" in last and "eta 0:02:00" in last
+
+    clock[0] = 1000.0
+    bar.advance(100, "layer2")  # earlier samples fall out of the 600s window
+    last = capsys.readouterr().err.split("\r")[-1]
+    assert "eta --:--" in last
+
+    clock[0] = 1010.0
+    bar.advance(700, "layer3")  # complete: eta is zero
+    last = capsys.readouterr().err.split("\r")[-1]
+    assert "100%" in last and "eta 0:00:00" in last
+    bar.close()

@@ -51,6 +51,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--suh-mode", choices=["auto", "bit1", "fp16_inscale"], default="auto", help="Input scale mode (canonical FLAG_SUH_IS_FP16 bit 10; bit 0 kept clear)")
     parser.add_argument("--no-verify", action="store_true", help="Skip 0-ULP disk verification after export")
     parser.add_argument("--dry-run", action="store_true", help="Print MCKP allocation plan without writing weights")
+    parser.add_argument("--progress", action="store_true", help="Show a param-weighted progress bar on stderr while quantizing")
     parser.add_argument("--synthetic-smoke", action="store_true", help="Run full E2E pipeline on a tiny synthetic model")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON manifest to stdout")
     args = parser.parse_args(argv)
@@ -75,6 +76,7 @@ def main(argv: List[str] | None = None) -> int:
                 fold_zero_bytes=not args.no_fold_zero_bytes,
                 verify_0ulp=not args.no_verify,
                 dry_run=args.dry_run,
+                progress=args.progress,
             )
     else:
         if args.model is None:
@@ -96,6 +98,7 @@ def main(argv: List[str] | None = None) -> int:
             fold_zero_bytes=not args.no_fold_zero_bytes,
             verify_0ulp=not args.no_verify,
             dry_run=args.dry_run,
+            progress=args.progress,
         )
 
     if args.as_json:

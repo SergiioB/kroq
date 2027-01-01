@@ -54,6 +54,9 @@ kroq-quant \
   --tier 3.0 \
   --zipf-mckp
 
+# Watch progress on stderr while converting:
+kroq-quant --model /path/to/HF-model-dir --output ./exports/MyModel-KroQ-3.0bpw --tier 3.0 --progress
+
 # Custom rate on the 1/8 bpw grid (e.g. 2.625 bpw) with FP16 input scales (FLAG_SUH_IS_FP16 bit 10):
 kroq-quant \
   --model /path/to/HF-model-dir \
@@ -63,6 +66,8 @@ kroq-quant \
 ```
 
 Available `--tier` presets: `2.0`, `2.5`, `3.0`, `3.5`, `4.0`, `iso-zipf`, `moe-4k`. Run `kroq-quant --help` for all supported flags (`--state-bits {16,18}`, `--hadamard {16,128}`, `--no-lever-f`, `--no-post-heal`, `--no-fold-zero-bytes`, `--no-verify`, `--json`).
+
+Add `--progress` to show a param-weighted progress bar on stderr while quantizing (one tick per linear layer / Zipf table, plus phase lines for rate allocation, writing, and 0-ULP verify). It is off by default, and stdout stays clean for `--json`:
 
 ---
 

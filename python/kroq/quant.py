@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import math
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -713,6 +715,81 @@ def solve_kf_lagrangian_mckp_v1(
     }
 
 
+class _ProgressBar:
+    """Minimal stderr-only progress bar (stdlib only, no new dependency).
+
+    Redraws in place with ``\r``; writes nothing when disabled or ``total == 0``.
+    ``advance(weight, label)`` adds ``weight`` (parameter count) to the done total.
+    Shows elapsed time from the first draw; the ETA uses a 600s sliding-window
+    rate and only appears after the second advance, otherwise ``eta --:--``.
+    """
+
+    WINDOW_S = 600.0
+
+    def __init__(self, total: int, *, enabled: bool = True, width: int = 30) -> None:
+        self.total = int(total)
+        self.enabled = bool(enabled) and self.total > 0
+        self.width = int(width)
+        self.done = 0
+        self._prev_len = 0
+        self._start = time.perf_counter()
+        self._samples: List[Tuple[float, int]] = [(self._start, 0)]
+        self._advances = 0
+        if self.enabled:
+            self._draw("")
+
+    @staticmethod
+    def _fmt(seconds: float) -> str:
+        s = int(round(max(seconds, 0.0)))
+        return f"{s // 3600}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+
+    def _eta_text(self, now: float) -> str:
+        if self.done >= self.total:
+            return "0:00:00"
+        if self._advances < 2:
+            return "--:--"
+        window = [s for s in self._samples if s[0] >= now - self.WINDOW_S]
+        if len(window) < 2:
+            return "--:--"
+        t0, d0 = window[0]
+        span = now - t0
+        if span <= 0:
+            return "--:--"
+        rate = (self.done - d0) / span
+        if rate <= 0:
+            return "--:--"
+        return self._fmt((self.total - self.done) / rate)
+
+    def _draw(self, label: str) -> None:
+        now = time.perf_counter()
+        frac = min(max(self.done / self.total, 0.0), 1.0)
+        filled = int(round(frac * self.width))
+        bar = "#" * filled + "-" * (self.width - filled)
+        text = (
+            f"{label} [{bar}] {frac * 100:.0f}% "
+            f"| elapsed {self._fmt(now - self._start)} | eta {self._eta_text(now)} "
+            f"| ({self.done}/{self.total})"
+        )
+        if len(text) < self._prev_len:
+            text = text.ljust(self._prev_len)
+        self._prev_len = len(text)
+        sys.stderr.write("\r" + text)
+        sys.stderr.flush()
+
+    def advance(self, weight: int, label: str = "") -> None:
+        if self.enabled:
+            self.done += int(weight)
+            self._advances += 1
+            self._samples.append((time.perf_counter(), self.done))
+            self._draw(label)
+
+    def close(self) -> None:
+        if self.enabled:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+            self.enabled = False
+
+
 @dataclass
 class QuantizedLinearResult:
     prefix: str
@@ -1293,6 +1370,7 @@ def quantize_safetensors_checkpoint(
     moe_4k_slab: Optional[bool] = None,
     verify_0ulp: bool = True,
     dry_run: bool = False,
+    progress: bool = False,
 ) -> Dict[str, Any]:
     """Quantize a local safetensors checkpoint into KroQ v1.0 (KRQ1/KRZ1) format.
 
@@ -1373,6 +1451,12 @@ def quantize_safetensors_checkpoint(
         sf, entry, data_offset = tensor_index[k]
         return load_safetensors_tensor(sf, k, entry, data_offset)
 
+    def _phase(msg: str) -> None:
+        if progress:
+            print(f"[kroq] {msg}", file=sys.stderr, flush=True)
+
+    _phase(f"allocating rates (MCKP, tier={tier})...")
+
     # Use exact Kronecker-Fisher Lagrangian sum-KL MCKP when backward Fisher is supplied.
     mckp_mode = "proxy_var_mckp_1_8"
     if linear_keys and dy_map is not None:
@@ -1442,6 +1526,15 @@ def quantize_safetensors_checkpoint(
     if dry_run:
         return {"dry_run": True, "plan": plan}
 
+    # Param-weighted progress total: vocab tensors only count when Zipf-quantized
+    # (otherwise they are raw passthrough, not quantize work).
+    bar = _ProgressBar(
+        linear_params + (vocab_params if use_zipf else 0), enabled=progress
+    )
+
+    def _n_elem(k: str) -> int:
+        return int(np.prod(tensor_index[k][1]["shape"], dtype=np.int64))
+
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1485,6 +1578,7 @@ def quantize_safetensors_checkpoint(
         out_tensors[f"{prefix}.g_scale"] = res.g_scale
         if res.s_row is not None:
             out_tensors[f"{prefix}.s_row"] = res.s_row
+        bar.advance(_n_elem(k), canon_k)
         slab_info = compute_moe_4k_slab_layout(res.packed.shape[0], res.n16) if use_moe4k else None
         layer_reports.append(
             {
@@ -1513,12 +1607,15 @@ def quantize_safetensors_checkpoint(
             )
             out_tensors.update(zt)
             zipf_reports.append(zmeta)
+            bar.advance(_n_elem(k), k)
         else:
             _register_raw_passthrough(k)
 
     for k in passthrough_keys:
         _register_raw_passthrough(k)
+    bar.close()
 
+    _phase("writing model.safetensors...")
     out_st = out_dir / "model.safetensors"
     save_safetensors_mixed(
         out_st,
@@ -1527,7 +1624,11 @@ def quantize_safetensors_checkpoint(
         metadata={"format": "kroq", "kroq_version": "1.0"},
     )
 
-    verify_res = verify_checkpoint_0ulp(out_st) if verify_0ulp else None
+    if verify_0ulp:
+        _phase("verifying 0-ULP...")
+        verify_res = verify_checkpoint_0ulp(out_st)
+    else:
+        verify_res = None
     manifest = {
         "format": "kroq",
         "version": "1.0",
